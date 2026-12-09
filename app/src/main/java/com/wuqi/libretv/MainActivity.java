@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.media.AudioManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -98,8 +99,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private static final String KEY_IMMERSIVE_PLAYER = "immersive_player";
     /** 画面模式：contain 完整（默认）/ cover 铺满裁切 / fill 拉伸 */
     private static final String KEY_FIT_MODE = "fit_mode";
-    /** 高级面板 3 秒自动隐藏；另有 onProgress 时间戳兜底，不依赖 Handler 一定触发 */
-    private static final int PANEL_HIDE_DELAY_MS = 3000;
+    /** 控制面板 5 秒自动隐藏；暂停时不隐藏，另有 onProgress 时间戳兜底 */
+    private static final int PANEL_HIDE_DELAY_MS = 5000;
+    /** 长按画面进入 2 倍速 / 暂停时唤出面板 */
+    private static final int LONG_PRESS_MS = 480;
+    /** 双击判定窗口 */
+    private static final int DOUBLE_TAP_MS = 320;
     private static final String KEY_LOCAL_MODE = "local_mode";
     private static final String KEY_LAN = "lan_mode";
     private static final String KEY_PORT = "local_port";
@@ -181,6 +186,22 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private LinearLayout playbackBar;
     private SeekBar playbackSeek;
     private TextView playbackTime;
+    private TextView playbackPlayBtn;
+    private TextView playbackSpeedBtn;
+    private TextView playbackFitBtn;
+    private TextView playbackEpisodeBtn;
+    /** 网页回写的播放态：暂停时面板不自动收起 */
+    private boolean videoPaused = true;
+    private double currentRate = 1.0;
+    private int episodeCurrent = 0;
+    private int episodeCount = 0;
+    /** 单击延迟执行（等双击判定），避免单击误暂停 */
+    private Runnable tapRunnable;
+    private long lastTapAt = 0;
+    private float lastTapX = 0, lastTapY = 0;
+    private Runnable longPressRunnable;
+    private boolean longPressFired = false;
+    private boolean speedBoosted = false;
     private TextView fabFullscreen;
     private boolean hasVideo = false;
     private boolean seekDragging = false;
@@ -1431,10 +1452,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     /**
-     * 抖音式沉浸播放层：默认不显示任何大控制条，画面纯净。
-     *  gestureLayer 铺满全屏：单击暂停/播放、左右滑快进、左半屏亮度、右半屏音量；
-     *  progressLine 底部 28dp 热区 + 3dp 细线：点击任意位置直接跳转、拖动实时跳转；
-     *  panelToggle 右上「⋯」：唤出完整高级面板（倍速/清晰度/画面/退出），3 秒自动隐藏。
+     * 沉浸播放层：默认画面纯净，控制面板按需唤出。
+     *  gestureLayer 铺满全屏：单击出面板、双击左右快进 10s、长按 2 倍速、
+     *  左右滑拖进度、左半屏上下滑亮度、右半屏上下滑音量；
+     *  panelToggle 右上「⋯」：与单击等效，唤出完整面板（选集/倍速/画面/投屏/更多）。
      */
     private void buildImmersiveLayer() {
         // 之前是 0x66FFFFFF（40% 白）3dp，压在亮画面（雪景、白墙、字幕页）上几乎看不见，
@@ -1683,21 +1704,31 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         return false;
     }
 
-    /** 全屏手势：单击暂停/播放、左右滑快进、左半屏亮度、右半屏音量。 */
+    /**
+     * 全屏手势（对齐主流手机播放器）：
+     *   单击        → 显示 / 收起控制面板（不再误触暂停）
+     *   双击左/右   → 快退 / 快进 10 秒；双击中间 → 播放 / 暂停
+     *   左右滑      → 拖动进度（显示预览时间）
+     *   左半屏上下滑 → 亮度；右半屏上下滑 → 音量
+     *   长按        → 按住 2 倍速，松手还原（暂停状态下改为唤出面板）
+     */
     private boolean handleGesture(View v, MotionEvent e) {
         /* 投屏面板是网页画的，铺满整屏；手势层此时必须完全让开，否则面板里的
            设备行与按钮收不到触摸（表现就是「面板出来了但点不动」）。 */
         if (castPanelOpen) return false;
-        if (!playbackMode || !immersiveLayersOn || advancedPanelVisible || webControlsMode) return false;
+        if (!playbackMode || !immersiveLayersOn || webControlsMode) return false;
         switch (e.getAction()) {
             case MotionEvent.ACTION_DOWN:
                 /* 落在网页 UI 上就直接放弃这一串手势，让触摸继续下发到 WebView。
                    ViewGroup 的规则：子 View 在 DOWN 上返回 false 就换下一个子 View。 */
                 if (pageUiZone(e.getX(), e.getY(), v.getHeight())) return false;
+                cancelTapPending();
                 gDownX = gLastX = e.getX();
                 gDownY = gLastY = e.getY();
                 gDownTime = System.currentTimeMillis();
                 gMode = 0;
+                longPressFired = false;
+                speedBoosted = false;
                 gStartSec = lastCurrent;
                 gPreviewSec = gStartSec;
                 gStartBrightness = getWindow().getAttributes().screenBrightness;
@@ -1707,15 +1738,36 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     gStartVolume = amDown.getStreamVolume(AudioManager.STREAM_MUSIC);
                     gMaxVolume = amDown.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
                 }
+                /* 长按：播放中按住 2 倍速；暂停中直接给面板 */
+                longPressRunnable = new Runnable() {
+                    @Override public void run() {
+                        longPressRunnable = null;
+                        longPressFired = true;
+                        lastPanelActionMs = System.currentTimeMillis();
+                        if (videoPaused) {
+                            showAdvancedPanel();
+                            showGestureHint("控制面板");
+                            scheduleHintHide(600);
+                        } else {
+                            speedBoosted = true;
+                            callJs("window.__ltv && window.__ltv.boost(true)");
+                            showGestureHint("2× 倍速播放中");
+                        }
+                    }
+                };
+                controlHandler.postDelayed(longPressRunnable, LONG_PRESS_MS);
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 float dx = e.getX() - gDownX, dy = e.getY() - gDownY;
                 if (gMode == 0) {
                     float ax = Math.abs(dx), ay = Math.abs(dy);
+                    if (ax > dp(18) || ay > dp(18)) cancelLongPressPending();
                     if (ax > dp(18) && ax > ay * 1.1f) gMode = 1;
                     else if (ay > dp(18)) gMode = (gDownX < v.getWidth() / 2f) ? 2 : 3;
                     else return true;
+                    lastTapAt = 0;   // 滑动过就不算双击
                 }
+                if (speedBoosted) { gLastX = e.getX(); gLastY = e.getY(); return true; }
                 if (gMode == 1) {
                     if (lastDuration > 0) {
                         double delta = dx / Math.max(1f, v.getWidth()) * lastDuration * 0.8;
@@ -1743,27 +1795,66 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 return true;
             }
             case MotionEvent.ACTION_UP:
+                cancelLongPressPending();
+                if (speedBoosted) {
+                    speedBoosted = false;
+                    callJs("window.__ltv && window.__ltv.boost(false)");
+                    showGestureHint("恢复 " + fmtRate(currentRate));
+                    scheduleHintHide(700);
+                    gMode = 0;
+                    return true;
+                }
+                if (longPressFired) { gMode = 0; return true; }
                 if (gMode == 1 && lastDuration > 0) {
                     callJs("window.__ltv && window.__ltv.seekTo(" + gPreviewSec + ")");
                     toast("跳到 " + fmtTime(gPreviewSec));
                     scheduleHintHide(700);
                 } else if (gMode == 0 && System.currentTimeMillis() - gDownTime < 350) {
-                    callJs("window.__ltv && window.__ltv.toggle()");
-                    showGestureHint("播放 / 暂停");
-                    scheduleHintHide(700);
-                } else if (gMode == 0 && System.currentTimeMillis() - gDownTime >= 600) {
-                    /* 长按画面（不滑动）＝ 唤出完整控制面板。
-                       单击已经给了播放/暂停，长按留作「找按钮」的第二次机会：
-                       面板里有 退出 / 网页 / 画面 / 进度条拖拽，比让用户盲点强。 */
-                    showAdvancedPanel();
-                    showGestureHint("控制面板");
-                    scheduleHintHide(600);
+                    long now = System.currentTimeMillis();
+                    boolean dbl = now - lastTapAt < DOUBLE_TAP_MS
+                            && Math.abs(e.getX() - lastTapX) < dp(80)
+                            && Math.abs(e.getY() - lastTapY) < dp(80);
+                    if (dbl) {
+                        lastTapAt = 0;
+                        cancelTapPending();
+                        float w = Math.max(1, v.getWidth());
+                        if (e.getX() < w * 0.35f) {
+                            callJs("window.__ltv && window.__ltv.seek(-10)");
+                            showGestureHint("« 快退 10 秒");
+                        } else if (e.getX() > w * 0.65f) {
+                            callJs("window.__ltv && window.__ltv.seek(10)");
+                            showGestureHint("快进 10 秒 »");
+                        } else {
+                            callJs("window.__ltv && window.__ltv.toggle()");
+                            showGestureHint(videoPaused ? "播放" : "暂停");
+                        }
+                        scheduleHintHide(700);
+                    } else {
+                        lastTapAt = now;
+                        lastTapX = e.getX();
+                        lastTapY = e.getY();
+                        cancelTapPending();
+                        tapRunnable = new Runnable() {
+                            @Override public void run() {
+                                tapRunnable = null;
+                                if (advancedPanelVisible) hideAdvancedPanel();
+                                else showAdvancedPanel();
+                            }
+                        };
+                        controlHandler.postDelayed(tapRunnable, 280);
+                    }
                 } else if (gMode != 0) {
                     scheduleHintHide(700);
                 }
                 gMode = 0;
                 return true;
             case MotionEvent.ACTION_CANCEL:
+                cancelLongPressPending();
+                cancelTapPending();
+                if (speedBoosted) {
+                    speedBoosted = false;
+                    callJs("window.__ltv && window.__ltv.boost(false)");
+                }
                 gMode = 0;
                 scheduleHintHide(400);
                 return true;
@@ -1771,18 +1862,45 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         return true;
     }
 
+    private void cancelLongPressPending() {
+        if (longPressRunnable != null) {
+            controlHandler.removeCallbacks(longPressRunnable);
+            longPressRunnable = null;
+        }
+    }
+
+    private void cancelTapPending() {
+        if (tapRunnable != null) {
+            controlHandler.removeCallbacks(tapRunnable);
+            tapRunnable = null;
+        }
+    }
+
     /**
-     * 全屏播放控制条（两行）：
-     *  第一行用 Android 原生 SeekBar 精确拖拽进度，比网页那条几像素高的进度条好用得多；
-     *  第二行是等分的大按钮，触摸目标 ≥52dp。
+     * 全屏播放控制面板（三行，触摸目标 ≥48dp）：
+     *  1) 原生 SeekBar：比网页那条几像素高的进度条好拖得多；
+     *  2) 播放行：上一集 / -10s / 播放暂停 / +10s / 下一集；
+     *  3) 工具行：选集 / 倍速 / 画面 / 投屏 / 更多。
+     * 上一版 8 颗按钮挤在一行，竖屏时总宽 448dp 超过手机屏宽，最后几颗被裁掉；
+     * 现在拆成 5+5，任何手机都放得下，也顺手补上了最缺的选集与倍速。
      */
     private void buildPlaybackBar() {
         playbackBar = new LinearLayout(this);
         playbackBar.setOrientation(LinearLayout.VERTICAL);
         playbackBar.setBackground(round(0xE61B1F27, 16));
-        playbackBar.setPadding(dp(12), dp(10), dp(12), dp(8));
+        playbackBar.setPadding(dp(12), dp(10), dp(12), dp(10));
         playbackBar.setVisibility(View.GONE);
         playbackBar.setClickable(true);
+        /* 手指落在面板任意位置都推迟自动收起，避免「刚想按就没了」 */
+        playbackBar.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    lastPanelActionMs = System.currentTimeMillis();
+                    if (!videoPaused) schedulePanelHide();
+                }
+                return false;
+            }
+        });
 
         LinearLayout rowSeek = new LinearLayout(this);
         rowSeek.setOrientation(LinearLayout.HORIZONTAL);
@@ -1826,59 +1944,110 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     toast("时长未知，暂不能拖动进度");
                 }
                 showPlaybackBarTemporarily();
+                if (!videoPaused) schedulePanelHide();
             }
         });
 
-        LinearLayout rowBtn = new LinearLayout(this);
-        rowBtn.setOrientation(LinearLayout.HORIZONTAL);
-        rowBtn.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0,
+        // ---- 播放行：上一集 / -10s / 播放暂停 / +10s / 下一集 ----
+        LinearLayout rowTransport = new LinearLayout(this);
+        rowTransport.setOrientation(LinearLayout.HORIZONTAL);
+        rowTransport.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams transportLp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        rowBtn.addView(playbackButton("退出", new View.OnClickListener() {
-            @Override public void onClick(View v) { exitPlayback(); }
-        }), btnLp);
-        rowBtn.addView(playbackButton("-10s", new View.OnClickListener() {
+
+        rowTransport.addView(playbackButton("上一集", new View.OnClickListener() {
+            @Override public void onClick(View v) { prevEpisode(); }
+        }), transportLp);
+        rowTransport.addView(playbackButton("−10s", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 callJs("window.__ltv && window.__ltv.seek(-10)");
-                toast("快退 10 秒");
+                showGestureHint("快退 10 秒");
+                scheduleHintHide(600);
             }
-        }), btnLp);
-        rowBtn.addView(playbackButton("播/停", new View.OnClickListener() {
-            @Override public void onClick(View v) { callJs("window.__ltv && window.__ltv.toggle()"); }
-        }), btnLp);
-        rowBtn.addView(playbackButton("+10s", new View.OnClickListener() {
+        }), transportLp);
+
+        playbackPlayBtn = (TextView) playbackButton("暂停", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                callJs("window.__ltv && window.__ltv.toggle()");
+                lastPanelActionMs = System.currentTimeMillis();
+                if (!videoPaused) schedulePanelHide();
+            }
+        });
+        rowTransport.addView(playbackPlayBtn, transportLp);
+
+        rowTransport.addView(playbackButton("+10s", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 callJs("window.__ltv && window.__ltv.seek(10)");
-                toast("快进 10 秒");
+                showGestureHint("快进 10 秒");
+                scheduleHintHide(600);
             }
-        }), btnLp);
-        rowBtn.addView(playbackButton("画面", new View.OnClickListener() {
-            @Override public void onClick(View v) { cycleFit(); }
-        }), btnLp);
-        // 「网页」把倍速 / 清晰度等网页设置控件放出来；原生条立即收起，
-        // 按返回键再切回原生条。两层控制栏永远不同时压在画面上。
-        rowBtn.addView(playbackButton("网页", new View.OnClickListener() {
-            @Override public void onClick(View v) { switchToWebControls(); }
-        }, false), btnLp);
-        rowBtn.addView(playbackButton("投屏", new View.OnClickListener() {
-            @Override public void onClick(View v) { showCastDialog(); }
-        }, false), btnLp);
-        rowBtn.addView(playbackButton("亮度", new View.OnClickListener() {
-            @Override public void onClick(View v) { cycleBrightness(); }
-        }), btnLp);
-        LinearLayout.LayoutParams rowBtnLp = new LinearLayout.LayoutParams(
+        }), transportLp);
+        rowTransport.addView(playbackButton("下一集", new View.OnClickListener() {
+            @Override public void onClick(View v) { nextEpisode(); }
+        }), transportLp);
+
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowBtnLp.topMargin = dp(6);
-        playbackBar.addView(rowBtn, rowBtnLp);
+        rowLp.topMargin = dp(4);
+        playbackBar.addView(rowTransport, rowLp);
+
+        // ---- 工具行：选集 / 倍速 / 画面 / 投屏 / 更多 ----
+        LinearLayout rowTools = new LinearLayout(this);
+        rowTools.setOrientation(LinearLayout.HORIZONTAL);
+        rowTools.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams toolLp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+
+        playbackEpisodeBtn = (TextView) playbackButton("选集", new View.OnClickListener() {
+            @Override public void onClick(View v) { showEpisodePicker(); }
+        }, false, true);
+        rowTools.addView(playbackEpisodeBtn, toolLp);
+
+        playbackSpeedBtn = (TextView) playbackButton("倍速 " + fmtRate(currentRate),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { cycleSpeed(); }
+                }, false, true);
+        playbackSpeedBtn.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) { showSpeedMenu(); return true; }
+        });
+        rowTools.addView(playbackSpeedBtn, toolLp);
+
+        playbackFitBtn = (TextView) playbackButton(shortFitLabel(), new View.OnClickListener() {
+            @Override public void onClick(View v) { cycleFit(); }
+        }, false, true);
+        rowTools.addView(playbackFitBtn, toolLp);
+
+        rowTools.addView(playbackButton("投屏", new View.OnClickListener() {
+            @Override public void onClick(View v) { showCastDialog(); }
+        }, false, true), toolLp);
+
+        rowTools.addView(playbackButton("更多", new View.OnClickListener() {
+            @Override public void onClick(View v) { showMoreMenu(); }
+        }, false, true), toolLp);
+
+        LinearLayout.LayoutParams toolsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        toolsLp.topMargin = dp(6);
+        playbackBar.addView(rowTools, toolsLp);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        // 底边距 56dp：面板底边（H-56）落在细进度线热区（H-50~H-22）之上，
-        // 两者即使同时可见也不会互相盖住；同时避开系统手势条。
-        lp.setMargins(dp(16), 0, dp(16), dp(56));
+        // 播放态系统栏已隐藏，底部只留少量安全边距，画面能多露一截
+        lp.setMargins(dp(16), 0, dp(16), dp(28));
         root.addView(playbackBar, lp);
+    }
+
+    /** 面板自动收起：暂停时保持可见，只有播放中才计时。 */
+    private void schedulePanelHide() {
+        cancelControlHide();
+        if (videoPaused) return;
+        if (!prefs.getBoolean(KEY_CONTROL_AUTOHIDE, true)) return;
+        controlHideTask = new Runnable() {
+            @Override public void run() { hideAdvancedPanel(); }
+        };
+        controlHandler.postDelayed(controlHideTask, PANEL_HIDE_DELAY_MS);
     }
 
     /** 画面模式由 Java 驱动并记住选择：完整(黑边) → 铺满(裁切) → 拉伸(变形)。
@@ -1901,8 +2070,234 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         callJs("window.__ltv && window.__ltv.setFit('" + next + "')");
         fitLabel = "cover".equals(next) ? "铺满（裁上下）"
                 : "contain".equals(next) ? "完整（有黑边）" : "拉伸（会变形）";
+        if (playbackFitBtn != null) playbackFitBtn.setText(shortFitLabel());
         toast("画面：" + fitLabel + "（竖屏始终完整）");
         appLog.i("player", "画面模式切换为 " + fitLabel);
+    }
+
+    private String shortFitLabel() {
+        String m = fitMode();
+        return "cover".equals(m) ? "铺满" : "fill".equals(m) ? "拉伸" : "完整";
+    }
+
+    private String fmtRate(double r) {
+        String s = String.format(Locale.US, "%.2f", r);
+        while (s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s += "0";
+        return s + "x";
+    }
+
+    private void updatePlayButton() {
+        if (playbackPlayBtn != null) playbackPlayBtn.setText(videoPaused ? "播放" : "暂停");
+    }
+
+    private void updateSpeedButton() {
+        if (playbackSpeedBtn != null) playbackSpeedBtn.setText("倍速 " + fmtRate(currentRate));
+    }
+
+    private void updateEpisodeLabel() {
+        if (playbackEpisodeBtn == null) return;
+        playbackEpisodeBtn.setText(episodeCount > 0
+                ? "选集 " + (episodeCurrent + 1) + "/" + episodeCount : "选集");
+    }
+
+    /** 面板弹出时同步一次真实状态，避免按钮文案与视频状态脱节。 */
+    private void refreshPlayerLabels() {
+        if (web == null) return;
+        try {
+            web.evaluateJavascript(
+                    "window.__ltv && window.__ltv.playerState ? window.__ltv.playerState() : ''",
+                    new ValueCallback<String>() {
+                        @Override public void onReceiveValue(String value) {
+                            String raw = jsString(value);
+                            if (raw == null || raw.isEmpty()) return;
+                            try {
+                                JSONObject o = new JSONObject(raw);
+                                videoPaused = o.optBoolean("paused", videoPaused);
+                                double r = o.optDouble("rate", currentRate);
+                                if (isFinite(r) && r >= 0.5 && r <= 3) currentRate = r;
+                                episodeCurrent = o.optInt("current", episodeCurrent);
+                                episodeCount = o.optInt("count", episodeCount);
+                                updatePlayButton();
+                                updateSpeedButton();
+                                updateEpisodeLabel();
+                            } catch (JSONException ignored) { }
+                        }
+                    });
+        } catch (Exception ignored) { }
+    }
+
+    private static boolean isFinite(double v) {
+        return !Double.isNaN(v) && !Double.isInfinite(v);
+    }
+
+    /** 倍速循环：0.75 → 1.0 → 1.25 → 1.5 → 2.0；长按可选更多档位。 */
+    private void cycleSpeed() {
+        double[] rates = {0.75, 1.0, 1.25, 1.5, 2.0};
+        int idx = 0;
+        double best = Double.MAX_VALUE;
+        for (int i = 0; i < rates.length; i++) {
+            double d = Math.abs(rates[i] - currentRate);
+            if (d < best) { best = d; idx = i; }
+        }
+        applySpeed(rates[(idx + 1) % rates.length]);
+    }
+
+    private void applySpeed(double rate) {
+        currentRate = rate;
+        callJs("window.__ltv && window.__ltv.setSpeed(" + rate + ", true)");
+        updateSpeedButton();
+        showGestureHint("倍速 " + fmtRate(rate));
+        scheduleHintHide(800);
+    }
+
+    private void showSpeedMenu() {
+        final double[] rates = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0};
+        CharSequence[] items = new CharSequence[rates.length];
+        for (int i = 0; i < rates.length; i++) items[i] = fmtRate(rates[i]);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("播放速度")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        applySpeed(rates[which]);
+                    }
+                })
+                .show();
+    }
+
+    /** 上一集 / 下一集：点网页剧集网格里的按钮，SPA 内切换，不整页刷新。 */
+    private void prevEpisode() {
+        callJs("window.__ltv && window.__ltv.prevEpisode()");
+        showGestureHint("上一集");
+        scheduleHintHide(700);
+        controlHandler.postDelayed(new Runnable() {
+            @Override public void run() { refreshPlayerLabels(); }
+        }, 900);
+    }
+
+    private void nextEpisode() {
+        callJs("window.__ltv && window.__ltv.nextEpisode()");
+        showGestureHint("下一集");
+        scheduleHintHide(700);
+        controlHandler.postDelayed(new Runnable() {
+            @Override public void run() { refreshPlayerLabels(); }
+        }, 900);
+    }
+
+    private void playEpisode(int idx) {
+        callJs("window.__ltv && window.__ltv.playEpisode(" + idx + ")");
+        showGestureHint("第 " + (idx + 1) + " 集");
+        scheduleHintHide(800);
+        controlHandler.postDelayed(new Runnable() {
+            @Override public void run() { refreshPlayerLabels(); }
+        }, 900);
+    }
+
+    /** 选集：向网页要「总集数 / 当前集」，再画一个原生数字网格。 */
+    private void showEpisodePicker() {
+        if (web == null) { toast("页面尚未加载"); return; }
+        try {
+            web.evaluateJavascript(
+                    "window.__ltv && window.__ltv.episodeInfo ? window.__ltv.episodeInfo() : ''",
+                    new ValueCallback<String>() {
+                        @Override public void onReceiveValue(String value) {
+                            String raw = jsString(value);
+                            int count = 0, current = 0;
+                            try {
+                                JSONObject o = new JSONObject(raw == null ? "{}" : raw);
+                                count = o.optInt("count", 0);
+                                current = o.optInt("current", 0);
+                            } catch (JSONException ignored) { }
+                            if (count <= 0) {
+                                toast("当前页面没有剧集列表（电影或单集资源）");
+                                return;
+                            }
+                            showEpisodeDialog(count, current);
+                        }
+                    });
+        } catch (Exception e) {
+            toast("读取剧集失败");
+        }
+    }
+
+    private void showEpisodeDialog(final int count, int current) {
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("选集（共 " + count + " 集）")
+                .setNegativeButton("取消", null)
+                .create();
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(10), dp(14), dp(10));
+        int cols = 5;
+        LinearLayout row = null;
+        for (int i = 0; i < count; i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                box.addView(row, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+            }
+            TextView b = new TextView(this);
+            b.setText(String.valueOf(i + 1));
+            b.setTextColor(i == current ? Color.WHITE : TEXT);
+            b.setTextSize(14);
+            b.setGravity(Gravity.CENTER);
+            b.setBackground(round(i == current ? ACCENT : SURFACE2, 10));
+            b.setClickable(true);
+            final int idx = i;
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    playEpisode(idx);
+                    dialog.dismiss();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+            lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+            row.addView(b, lp);
+        }
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        dialog.setView(sv);
+        dialog.show();
+        refreshPlayerLabels();
+    }
+
+    /** 「更多」菜单：网页控制栏 / 亮度 / 横竖屏 / 退出，避免主面板继续膨胀。 */
+    private void showMoreMenu() {
+        final CharSequence[] items = {
+                "网页控制栏（倍速 / 清晰度）",
+                "亮度：" + brightnessLabel(),
+                "切换竖屏 / 横屏",
+                "退出全屏"
+        };
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("更多")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        if (which == 0) switchToWebControls();
+                        else if (which == 1) cycleBrightness();
+                        else if (which == 2) toggleOrientation();
+                        else exitPlayback();
+                    }
+                })
+                .show();
+    }
+
+    private String brightnessLabel() {
+        return brightnessStep == 0 ? "跟随系统" : brightnessStep == 1 ? "60%" : "100%";
+    }
+
+    private void toggleOrientation() {
+        int o = getResources().getConfiguration().orientation;
+        if (o == Configuration.ORIENTATION_LANDSCAPE) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            toast("竖屏播放");
+        } else {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            toast("横屏播放");
+        }
     }
 
     // ------------------------------------------------------------ 控制条显隐
@@ -1929,6 +2324,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackBar.bringToFront();
         callJs("window.__ltv && window.__ltv.setNativeBar(true)");
         if (!prefs.getBoolean(KEY_CONTROL_AUTOHIDE, true)) return;
+        if (videoPaused) return;   // 暂停时保留控制条
         controlHideTask = new Runnable() {
             @Override public void run() { hidePlaybackBar(); }
         };
@@ -1952,12 +2348,13 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         else showAdvancedPanel();
     }
 
-    /** 沉浸模式：只有用户点右上「⋯」才出现完整面板，3 秒后自动收起。 */
+    /** 沉浸模式：单击画面 / 右上「⋯」唤出完整面板，播放中 5 秒后自动收起（暂停时保持）。 */
     private void showAdvancedPanel() {
         if (playbackBar == null) return;
         cancelControlHide();
         advancedPanelVisible = true;
         lastPanelActionMs = System.currentTimeMillis();
+        refreshPlayerLabels();
         // 面板自带 SeekBar，网页控制栏必须让位：否则网页 art-bottom 的进度条
         // 与面板里的 SeekBar 会同时出现在画面底部，两层互相抢触摸。
         callJs("window.__ltv && window.__ltv.hideWebControls()");
@@ -1971,10 +2368,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackBar.bringToFront();
         // 面板自带 SeekBar，必须收起底部细进度线：两者同显会叠在画面底部抢触摸
         syncProgressLine();
-        controlHideTask = new Runnable() {
-            @Override public void run() { hideAdvancedPanel(); }
-        };
-        controlHandler.postDelayed(controlHideTask, PANEL_HIDE_DELAY_MS);
+        // 暂停时不自动收起：用户暂停往往就是要选集 / 调倍速 / 投屏
+        schedulePanelHide();
     }
 
     private void hideAdvancedPanel() {
@@ -1995,6 +2390,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
      */
     private void hidePanelIfIdle() {
         if (seekDragging) return;
+        if (videoPaused) return;   // 暂停时面板常驻，方便选集 / 调倍速
         if (playbackBar == null || playbackBar.getVisibility() != View.VISIBLE) return;
         if (!prefs.getBoolean(KEY_CONTROL_AUTOHIDE, true)) return;
         long limit = immersiveLayersOn ? PANEL_HIDE_DELAY_MS : CONTROL_HIDE_DELAY_MS;
@@ -2028,7 +2424,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         callJs("window.__ltv && window.__ltv.setNativeBar(true)");
         if (prefs.getBoolean(KEY_IMMERSIVE_PLAYER, true)) {
             setImmersiveLayers(true);
-            toast("已回到沉浸播放：单击暂停 / 左右滑快进");
+            toast("已回到沉浸播放：单击出控制栏 / 双击左右快进");
         } else {
             // 经典模式也要把底部细进度线放回来，否则播放时没有任何进度可视
             setImmersiveLayers(false);
@@ -2041,18 +2437,24 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         return playbackButton(label, listener, true);
     }
 
+    private View playbackButton(String label, View.OnClickListener listener,
+                                boolean resetTimer) {
+        return playbackButton(label, listener, resetTimer, false);
+    }
+
     private View playbackButton(String label, final View.OnClickListener listener,
-                                final boolean resetTimer) {
+                                final boolean resetTimer, final boolean small) {
         TextView t = new TextView(this);
         t.setText(label);
         t.setTextColor(TEXT);
-        t.setTextSize(13);
+        t.setTextSize(small ? 12 : 14);
         t.setGravity(Gravity.CENTER);
         t.setSingleLine(true);
-        t.setMinWidth(dp(56));
-        t.setMinHeight(dp(52));
-        t.setPadding(dp(9), dp(10), dp(9), dp(10));
-        t.setBackground(round(SURFACE2, 10));
+        // 5 颗一行：48dp × 5 + 2dp 间距 × 10 = 260dp，320dp 窄屏也放得下
+        t.setMinWidth(dp(48));
+        t.setMinHeight(dp(small ? 42 : 52));
+        t.setPadding(dp(4), dp(small ? 8 : 10), dp(4), dp(small ? 8 : 10));
+        t.setBackground(round(small ? 0xFF20262F : SURFACE2, 10));
         t.setClickable(true);
         t.setFocusable(true);
         t.setOnClickListener(new View.OnClickListener() {
@@ -2064,7 +2466,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        p.setMargins(dp(4), 0, dp(4), 0);
+        p.setMargins(dp(2), 0, dp(2), 0);
         t.setLayoutParams(p);
         return t;
     }
@@ -2557,9 +2959,16 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 setImmersiveLayers(immersivePlay);
                 if (immersivePlay) {
                     if (progressLine != null) progressLine.invalidate();
-                    if (!prefs.getBoolean("immersive_hint_shown", false)) {
-                        toast("沉浸播放：单击暂停 / 左右滑快进 / 长按出面板 / 左上 ✕ 退出");
-                        prefs.edit().putBoolean("immersive_hint_shown", true).apply();
+                    /* 进入播放先亮一次控制面板：用户不用猜「怎么没有按钮」，
+                       播放中 5 秒后自动收起，暂停时保持。 */
+                    controlHandler.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (playbackMode && !webControlsMode) showAdvancedPanel();
+                        }
+                    }, 400);
+                    if (!prefs.getBoolean("immersive_hint_shown_v2", false)) {
+                        toast("单击出控制栏 · 双击左右快进10秒 · 长按2倍速 · 左右滑拖进度");
+                        prefs.edit().putBoolean("immersive_hint_shown_v2", true).apply();
                     }
                 } else {
                     setImmersiveLayers(false);
@@ -2571,6 +2980,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         } else {
             // 退出全屏必须撤掉所有覆盖样式与手势层，否则竖屏小播放器会没有网页控制栏
             cancelControlHide();
+            cancelTapPending();
+            cancelLongPressPending();
+            if (speedBoosted) {
+                speedBoosted = false;
+                callJs("window.__ltv && window.__ltv.boost(false)");
+            }
             webControlsMode = false;
             advancedPanelVisible = false;
             setImmersiveLayers(false);
@@ -2792,6 +3207,47 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     hasVideo = on;
                     if (!on) lastDuration = 0;
                     updateFabFullscreen();
+                }
+            });
+        }
+
+        /** 网页回写播放 / 暂停：暂停时面板不自动收起，并同步「播放/暂停」按钮文案。 */
+        @JavascriptInterface
+        public void onPlayState(final boolean paused) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    videoPaused = paused;
+                    updatePlayButton();
+                    if (paused) {
+                        cancelControlHide();      // 暂停 → 面板常驻
+                    } else if (advancedPanelVisible) {
+                        schedulePanelHide();      // 继续播放 → 重新开始计时
+                    }
+                }
+            });
+        }
+
+        /** 网页回写倍速（用户在网页控制栏里改的也会同步回原生按钮）。 */
+        @JavascriptInterface
+        public void onRate(final double rate) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (isFinite(rate) && rate >= 0.5 && rate <= 3) {
+                        currentRate = rate;
+                        updateSpeedButton();
+                    }
+                }
+            });
+        }
+
+        /** 网页回写选集位置：「选集 3/24」。 */
+        @JavascriptInterface
+        public void onEpisode(final int current, final int count) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    episodeCurrent = Math.max(0, current);
+                    episodeCount = Math.max(0, count);
+                    updateEpisodeLabel();
                 }
             });
         }

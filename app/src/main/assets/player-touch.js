@@ -123,6 +123,131 @@
     } catch (e) { return false; }
   }
 
+  // ---------------------------------------------------------------- 播放状态 / 倍速 / 选集
+  /* 上游 watch 页是「URL 即状态」+ React 渲染：
+     - 选集：右侧剧集网格里的数字按钮（当前集带 episode-active 类），点击即 SPA 切换，
+       不需要整页刷新；这里直接点它，保留播放器的换集体验；
+     - 倍速：直接控制 <video>.playbackRate，持久化到 localStorage，切集后重新套用；
+     - 播放状态：capture 监听 media 事件回写原生按钮文案，暂停时原生面板不自动收起。 */
+  var desiredRate = 1;
+  try {
+    var savedRate = parseFloat(localStorage.getItem('ltv-rate') || '1');
+    if (isFinite(savedRate) && savedRate >= 0.5 && savedRate <= 3) desiredRate = savedRate;
+  } catch (e) { }
+  var boostActive = false;
+  var lastRateSetAt = 0;
+
+  /** 剧集网格里的数字按钮；找不到活动集时按「剧集列表」标题反查容器。 */
+  function episodeButtons() {
+    var act = document.querySelector('button.episode-active');
+    var box = act && act.parentElement;
+    if (!box) {
+      var hs = document.querySelectorAll('h2');
+      for (var i = 0; i < hs.length; i++) {
+        if ((hs[i].textContent || '').indexOf('剧集列表') >= 0) {
+          var sec = null;
+          try { sec = hs[i].closest('aside'); } catch (e) { }
+          if (!sec) {
+            var p1 = hs[i].parentElement, p2 = p1 && p1.parentElement;
+            sec = p2 || p1;
+          }
+          if (sec) box = sec.querySelector('div.grid');
+          break;
+        }
+      }
+    }
+    if (!box) return [];
+    return [].slice.call(box.querySelectorAll('button')).filter(function (b) {
+      return /^\s*\d+\s*$/.test(b.textContent || '');
+    });
+  }
+
+  function episodeInfo() {
+    var btns = episodeButtons();
+    var count = 0, cur = 0;
+    /* 用按钮上的数字而不是数组下标：剧集列表可以切成倒序，
+       倒序时数组下标与「第几集」相反，按数字才和用户看到的一致。 */
+    for (var i = 0; i < btns.length; i++) {
+      var n = parseInt((btns[i].textContent || '').trim(), 10);
+      if (isFinite(n) && n > count) count = n;
+    }
+    var act = document.querySelector('button.episode-active');
+    if (act) {
+      var a = parseInt((act.textContent || '').trim(), 10);
+      if (isFinite(a) && a > 0) cur = a - 1;
+    } else {
+      try {
+        var q = parseInt(new URLSearchParams(location.search).get('index') || '0', 10);
+        if (isFinite(q) && q >= 0) cur = q;
+      } catch (e) { cur = 0; }
+    }
+    return { count: count, current: Math.max(0, cur) };
+  }
+
+  function playEpisode(idx) {
+    var btns = episodeButtons();
+    var want = Number(idx) + 1;
+    if (!isFinite(want) || want < 1) return false;
+    for (var i = 0; i < btns.length; i++) {
+      if (parseInt((btns[i].textContent || '').trim(), 10) === want) {
+        try { btns[i].click(); return true; } catch (e) { return false; }
+      }
+    }
+    return false;
+  }
+
+  function applyRate(force) {
+    var v = vid();
+    if (!v) return;
+    if (boostActive && !force) return;
+    if (Math.abs(v.playbackRate - desiredRate) > 0.01) {
+      lastRateSetAt = Date.now();
+      try { v.playbackRate = desiredRate; } catch (e) { }
+    }
+  }
+
+  function reportPlayState(paused) {
+    var fn = bridge('onPlayState');
+    if (fn) { try { fn(!!paused); } catch (e) { } }
+  }
+
+  function reportEpisode() {
+    var fn = bridge('onEpisode');
+    if (!fn) return;
+    try {
+      var info = episodeInfo();
+      fn(info.current, info.count);
+    } catch (e) { }
+  }
+
+  function mediaEvent(e) {
+    var v = e.target;
+    if (!v || v.tagName !== 'VIDEO') return;
+    if (e.type === 'play') {
+      applyRate(false);
+      reportPlayState(false);
+    } else if (e.type === 'pause' || e.type === 'ended') {
+      reportPlayState(true);
+    } else if (e.type === 'loadedmetadata') {
+      applyRate(true);
+      reportPlayState(!!v.paused);
+      setTimeout(reportEpisode, 600);
+    } else if (e.type === 'ratechange') {
+      if (boostActive) return;
+      if (Date.now() - lastRateSetAt < 250) return;
+      var r = Number(v.playbackRate);
+      if (isFinite(r) && r >= 0.5 && r <= 3) {
+        desiredRate = r;
+        try { localStorage.setItem('ltv-rate', String(r)); } catch (err) { }
+        var fn = bridge('onRate');
+        if (fn) { try { fn(r); } catch (err2) { } }
+      }
+    }
+  }
+  ['play', 'pause', 'ended', 'loadedmetadata', 'ratechange'].forEach(function (ev) {
+    try { document.addEventListener(ev, mediaEvent, true); } catch (e) { }
+  });
+
   function hasClass(node, cls) {
     if (!node || !node.className || typeof node.className !== 'string') return false;
     return (' ' + node.className + ' ').indexOf(' ' + cls + ' ') >= 0;
@@ -809,10 +934,22 @@
     reportProgress(true);
   }
 
+  var lastHref = '';
   function check() {
     /* 样式表可能被 SPA 路由切换整段重建掉。这里做一次存在性检查（单次 getElementById，
        开销可忽略），不存在才补注入 —— 替代过去由 MutationObserver 承担的那部分职责。 */
     injectStyle();
+    /* SPA 切集时 URL 的 index 会变、<video> 可能被复用：延迟重报一次选集与倍速，
+       让原生「选集 n/N」「1.5x」的标签跟着走。 */
+    try {
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        setTimeout(function () {
+          applyRate(true);
+          reportEpisode();
+        }, 900);
+      }
+    } catch (e) { }
     var v = vid();
     var has = !!v;
     if (has !== lastVideo) {
@@ -1136,6 +1273,56 @@
       var m = arr[(arr.indexOf(cur) + 1 + arr.length) % arr.length];
       window.__ltv.setFit(m);
       return m;
+    },
+    // ------------------------------------------------------------ 选集 / 倍速（原生面板用）
+    /** 设置倍速；persist=false 时只临时生效（长按 2 倍速结束会还原）。 */
+    setSpeed: function (rate, persist) {
+      var r = Number(rate);
+      if (!isFinite(r)) return desiredRate;
+      r = Math.max(0.5, Math.min(3, r));
+      desiredRate = r;
+      if (persist !== false) {
+        try { localStorage.setItem('ltv-rate', String(r)); } catch (e) { }
+      }
+      applyRate(true);
+      return r;
+    },
+    getSpeed: function () { return desiredRate; },
+    /** 长按画面：按住临时 2 倍速，松手还原。 */
+    boost: function (on) {
+      var v = vid();
+      if (!v) return 'novideo';
+      if (on) {
+        boostActive = true;
+        lastRateSetAt = Date.now();
+        try { v.playbackRate = 2; } catch (e) { }
+      } else {
+        boostActive = false;
+        applyRate(true);
+      }
+      return 'ok';
+    },
+    /** {"count":N,"current":0-based}；电影没有剧集网格时 count=0。 */
+    episodeInfo: function () { return JSON.stringify(episodeInfo()); },
+    playEpisode: function (idx) { return playEpisode(idx) ? 'ok' : 'fail'; },
+    prevEpisode: function () {
+      var i = episodeInfo();
+      return playEpisode(i.current - 1) ? 'ok' : 'fail';
+    },
+    nextEpisode: function () {
+      var i = episodeInfo();
+      return playEpisode(i.current + 1) ? 'ok' : 'fail';
+    },
+    /** 原生面板打开时一次性同步：播放态 / 倍速 / 选集位置。 */
+    playerState: function () {
+      var v = vid();
+      var i = episodeInfo();
+      return JSON.stringify({
+        paused: v ? !!v.paused : true,
+        rate: v && isFinite(v.playbackRate) ? v.playbackRate : desiredRate,
+        current: i.current,
+        count: i.count
+      });
     },
     /** 供原生查询当前状态 */
     info: function () {
