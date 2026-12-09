@@ -1,0 +1,62 @@
+apply plugin: 'com.android.application'
+
+// 本地签名配置（可选）：存在 keystore.properties 时 release 用其签名，否则回退 debug 签名
+def ksPropsFile = rootProject.file('keystore.properties')
+def ksProps = new Properties()
+if (ksPropsFile.exists()) ksProps.load(new FileInputStream(ksPropsFile))
+
+android {
+    namespace 'com.wuqi.libretv'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'com.wuqi.libretv'
+        minSdk 21
+        targetSdk 35
+        // 本项目自有版本：与内置 LibreTV 上游版本（见 tools/prepare-node.py 锁定）
+        // 分开管理；build-apk.sh 会把 versionName 写进 APK 文件名。
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    signingConfigs {
+        if (ksPropsFile.exists()) {
+            release {
+                storeFile rootProject.file(ksProps['storeFile'])
+                storePassword ksProps['storePassword']
+                keyAlias ksProps['keyAlias']
+                keyPassword ksProps['keyPassword']
+            }
+        }
+    }
+
+    lint {
+        // 本地构建不跑 release lintVital（其工件需额外从仓库拉取）；需要时手动跑 lint 任务
+        checkReleaseBuilds false
+    }
+
+    buildTypes {
+        debug { }
+        release {
+            minifyEnabled false
+            if (ksPropsFile.exists()) signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    // 内置 Node 与依赖库必须以真实文件形式解压到 nativeLibraryDir 才能被 exec / dlopen
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // 这些 .so 是可执行 ELF 而非 JNI 库，必须原样保留。
+            // 全部标记为 keep 后 strip 任务只做复制，不需要本机安装 NDK；
+            // 不能直接禁用 strip 任务，否则 packageDebug 会拿到空的原生库输入。
+            keepDebugSymbols += ['**/*.so']
+        }
+    }
+}

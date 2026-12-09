@@ -1,0 +1,12 @@
+// AGP 以 buildscript classpath 方式引入（而非 plugins DSL）：
+// 本机 Gradle 缓存中已有 com.android.tools.build:gradle 工件，
+// 可以离线构建，不依赖插件标记工件的下载。
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.13.2'
+    }
+}
