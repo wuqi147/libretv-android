@@ -2447,12 +2447,19 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         TextView t = new TextView(this);
         t.setText(label);
         t.setTextColor(TEXT);
-        t.setTextSize(small ? 12 : 14);
+        t.setTextSize(small ? 11 : 14);
         t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
+        if (small) {
+            // 工具行文案可能较长（倍速 1.25x / 选集 12/25），允许折成两行不被裁掉
+            t.setSingleLine(false);
+            t.setMaxLines(2);
+            t.setLineSpacing(0, 0.95f);
+        } else {
+            t.setSingleLine(true);
+        }
         // 5 颗一行：48dp × 5 + 2dp 间距 × 10 = 260dp，320dp 窄屏也放得下
         t.setMinWidth(dp(48));
-        t.setMinHeight(dp(small ? 42 : 52));
+        t.setMinHeight(dp(small ? 44 : 52));
         t.setPadding(dp(4), dp(small ? 8 : 10), dp(4), dp(small ? 8 : 10));
         t.setBackground(round(small ? 0xFF20262F : SURFACE2, 10));
         t.setClickable(true);
