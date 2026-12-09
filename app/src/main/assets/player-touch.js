@@ -248,6 +248,29 @@
     try { document.addEventListener(ev, mediaEvent, true); } catch (e) { }
   });
 
+  /* 底部网页浮层（跳过片头/片尾按钮）是否可见：可见时手势层要给网页让出一条
+     底部触摸带，否则那颗按钮永远点不到；不可见时底部也交给手势层，
+     避免画面下方出现「点了没反应」的死区。 */
+  var bottomUiShown = false;
+  function hasBottomUi() {
+    try {
+      var els = document.querySelectorAll('[class*="bottom-16"]');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!el || el.offsetParent === null) continue;
+        if ((el.textContent || '').indexOf('跳过') >= 0) return true;
+      }
+    } catch (e) { }
+    return false;
+  }
+  function reportBottomUi() {
+    var now = hasBottomUi();
+    if (now === bottomUiShown) return;
+    bottomUiShown = now;
+    var fn = bridge('onBottomUi');
+    if (fn) { try { fn(now); } catch (e) { } }
+  }
+
   function hasClass(node, cls) {
     if (!node || !node.className || typeof node.className !== 'string') return false;
     return (' ' + node.className + ' ').indexOf(' ' + cls + ' ') >= 0;
@@ -761,6 +784,15 @@
       '  opacity: 0 !important; visibility: hidden !important;',
       '  pointer-events: none !important;',
       '}',
+      /* --- 原生控制模式：网页控制栏（含粗蓝进度条 / 迷你进度条）彻底不显示 ---
+         之前只压了 art-control-show，但 ArtPlayer 的内部状态仍会把 art-bottom
+         留在屏幕上，于是「暂停 / 上一集 / 音量 / 蓝进度条」常驻，和原生面板重复。
+         这里整块隐藏，只保留原生面板与字幕；用户点「更多 → 网页控制栏」时才恢复。 */
+      'html.ltv-native .art-bottom, html.ltv-native .art-controls,',
+      'html.ltv-native .art-progress, html.ltv-native .art-control-progress {',
+      '  opacity: 0 !important; visibility: hidden !important;',
+      '  pointer-events: none !important; display: none !important;',
+      '}',
       '.art-fullscreen .art-control, .art-fullscreen-web .art-control {',
       '  min-width: 54px !important; min-height: 54px !important;',
       '}',
@@ -939,6 +971,7 @@
     /* 样式表可能被 SPA 路由切换整段重建掉。这里做一次存在性检查（单次 getElementById，
        开销可忽略），不存在才补注入 —— 替代过去由 MutationObserver 承担的那部分职责。 */
     injectStyle();
+    reportBottomUi();
     /* SPA 切集时 URL 的 index 会变、<video> 可能被复用：延迟重报一次选集与倍速，
        让原生「选集 n/N」「1.5x」的标签跟着走。 */
     try {
@@ -1123,12 +1156,24 @@
       } catch (e) { }
       return on ? 'on' : 'off';
     },
+    /**
+     * 原生播放模式开关：开启后网页自带控制栏整块隐藏（含底部粗进度条），
+     * 画面里只保留字幕与原生面板；关闭则恢复网页控制栏（网页控制模式）。
+     */
+    setNativeMode: function (on) {
+      try {
+        var cl = document.documentElement.classList;
+        if (on) cl.add('ltv-native'); else cl.remove('ltv-native');
+      } catch (e) { }
+      return on ? 'on' : 'off';
+    },
     /** 「网页」按钮：收起原生条，把倍速 / 清晰度等网页设置控件放出来。 */
     showWebControls: function () {
       webControlsWanted = true;
       try {
         var cl = document.documentElement.classList;
         cl.remove('ltv-native-bar');
+        cl.remove('ltv-native');
         cl.add('ltv-web-controls');
       } catch (e) { }
       ['.art-bottom', '.art-controls'].forEach(function (sel) {
@@ -1144,6 +1189,7 @@
         var cl = document.documentElement.classList;
         cl.remove('ltv-web-controls');
         cl.remove('ltv-native-bar');
+        cl.add('ltv-native');
       } catch (e) { }
       ['.art-bottom', '.art-controls'].forEach(function (sel) {
         var el = q(sel);

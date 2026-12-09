@@ -192,6 +192,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private TextView playbackEpisodeBtn;
     /** 网页回写的播放态：暂停时面板不自动收起 */
     private boolean videoPaused = true;
+    /** 左上网页按钮（退出全屏 / 投屏）当前是否可见：只在控制面板出现时放行触摸 */
+    private boolean webUiVisible = false;
+    /** 网页底部「跳过片头/片尾」浮层是否可见：只在此时给网页让出底部触摸区 */
+    private boolean bottomWebUi = false;
     private double currentRate = 1.0;
     private int episodeCurrent = 0;
     private int episodeCount = 0;
@@ -1621,11 +1625,19 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
     }
 
+    /** 右上「⋯」只在控制面板 / 网页控制栏出现时显示；空闲全屏时不残留任何按钮。 */
+    private void syncPanelToggle() {
+        if (panelToggle == null) return;
+        boolean show = playbackMode && (advancedPanelVisible || webControlsMode);
+        panelToggle.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) panelToggle.bringToFront();
+    }
+
     private void setImmersiveLayers(boolean on) {
         immersiveLayersOn = on;
         if (gestureLayer != null) gestureLayer.setVisibility(on ? View.VISIBLE : View.GONE);
-        if (panelToggle != null) panelToggle.setVisibility(on ? View.VISIBLE : View.GONE);
         if (gestureHint != null) gestureHint.setVisibility(View.GONE);
+        syncPanelToggle();
         // 退出口不跟着沉浸模式走：只要还在播放态就必须看得见
         syncExitBtn();
         /* 底部细进度线与「沉浸模式」解耦，只跟「是否在播放」走。
@@ -1697,10 +1709,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
      * 的按钮和进度条永远点不到。
      */
     private boolean pageUiZone(float x, float y, int h) {
-        /* 两颗按钮横排：「✕ 退出全屏」约 110dp + 8dp 间距 + 「投屏」约 76dp，
-           取 250dp 留出大字号 / 长文案的余量。 */
-        if (x <= dp(250) && y <= dp(76)) return true;   // 左上：退出全屏 / 投屏
-        if (y >= h - dp(96)) return true;               // 底部控制栏 / 迷你进度条
+        /* 左上按钮只在面板出现（webUiVisible）时存在；隐藏时把这片区域还给手势层，
+           否则点击左上角会「没反应」。 */
+        if (webUiVisible && x <= dp(250) && y <= dp(76)) return true;
+        /* 底部只在网页浮层（跳过片头/片尾）真实可见时让行；否则底部也用于
+           单击唤出面板 / 拖动进度，避免画面下方一条死区。 */
+        if (bottomWebUi && y >= h - dp(96)) return true;
         return false;
     }
 
@@ -2361,6 +2375,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         callJs("window.__ltv && window.__ltv.setNativeBar(true)");
         // 网页里那些浮在底部的按钮（跳过片头/片尾）要让开，否则正压在面板按钮行上
         callJs("window.__ltv && window.__ltv.setPanel(true)");
+        // 面板出现才允许左上网页按钮（退出全屏 / 投屏）显示并接收触摸
+        webUiVisible = true;
+        callJs("window.__ltv && window.__ltv.setUiVisible(true)");
+        syncPanelToggle();
         playbackBar.animate().cancel();
         playbackBar.setAlpha(1f);
         playbackBar.setClickable(true);
@@ -2381,6 +2399,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackBar.setVisibility(View.GONE);
         playbackBar.setClickable(false);
         callJs("window.__ltv && window.__ltv.setPanel(false)");
+        // 空闲全屏：连左上「退出全屏 / 投屏」也一起收起，只留画面
+        webUiVisible = false;
+        callJs("window.__ltv && window.__ltv.setUiVisible(false)");
+        syncPanelToggle();
         syncProgressLine();
     }
 
@@ -2407,8 +2429,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         hideAdvancedPanel();
         if (gestureLayer != null) gestureLayer.setVisibility(View.GONE);
         if (progressLine != null) progressLine.setVisibility(View.GONE);
+        // 网页控制栏模式：恢复 ArtPlayer 控制栏，左上按钮继续可见
+        webUiVisible = true;
+        callJs("window.__ltv && window.__ltv.setNativeMode(false)");
+        callJs("window.__ltv && window.__ltv.setUiVisible(true)");
         // 保留右上「⋯」作为回到播放界面的入口；投屏入口由网页 DOM 那颗承担
-        if (panelToggle != null) { panelToggle.setVisibility(View.VISIBLE); panelToggle.bringToFront(); }
+        syncPanelToggle();
         // 网页栏形态下手势层已经让开，左上「✕ 退出」必须继续留在最上层
         syncExitBtn();
         callJs("window.__ltv && window.__ltv.showWebControls()");
@@ -2420,8 +2446,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private void switchToNativeControls() {
         if (!playbackMode) return;
         webControlsMode = false;
+        webUiVisible = false;
         callJs("window.__ltv && window.__ltv.hideWebControls()");
         callJs("window.__ltv && window.__ltv.setNativeBar(true)");
+        callJs("window.__ltv && window.__ltv.setNativeMode(true)");
+        callJs("window.__ltv && window.__ltv.setUiVisible(false)");
+        syncPanelToggle();
         if (prefs.getBoolean(KEY_IMMERSIVE_PLAYER, true)) {
             setImmersiveLayers(true);
             toast("已回到沉浸播放：单击出控制栏 / 双击左右快进");
@@ -2949,14 +2979,15 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             bottomBar.setVisibility(View.GONE);
             fabRestore.setVisibility(View.GONE);
 
-            // 网页控制栏全程让位；视频按用户选择的模式铺满
+            // 网页控制栏 / 粗进度条全程让位；视频按用户选择的模式铺满
             callJs("window.__ltv && window.__ltv.hideWebControls()");
             callJs("window.__ltv && window.__ltv.setNativeBar(true)");
+            callJs("window.__ltv && window.__ltv.setNativeMode(true)");
             callJs("window.__ltv && window.__ltv.setFit('" + fitMode() + "')");
-            /* 播放态强制显示网页里的按钮行（退出全屏 / 投屏）。
-               默认判定靠 isFullscreen()，但有些机型全屏类名判不出来，
-               那时按钮会跟着一起消失 —— 用户就再也找不到投屏了。 */
-            callJs("window.__ltv && window.__ltv.setUiVisible(true)");
+            /* 空闲全屏不显示任何常驻按钮：左上「退出全屏 / 投屏」跟着控制面板
+               一起出现、一起收起（点画面唤出面板即可看到）。 */
+            webUiVisible = false;
+            callJs("window.__ltv && window.__ltv.setUiVisible(false)");
 
             boolean immersivePlay = prefs.getBoolean(KEY_IMMERSIVE_PLAYER, true);
             if (changed) {
@@ -2995,9 +3026,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             }
             webControlsMode = false;
             advancedPanelVisible = false;
+            webUiVisible = false;
+            bottomWebUi = false;
             setImmersiveLayers(false);
             callJs("window.__ltv && window.__ltv.hideWebControls()");
             callJs("window.__ltv && window.__ltv.setNativeBar(false)");
+            callJs("window.__ltv && window.__ltv.setNativeMode(false)");
             /* 回到网页自己的可见性判定：竖屏小窗里不该再顶着一行按钮 */
             callJs("window.__ltv && window.__ltv.setUiVisible(null)");
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -3013,8 +3047,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             getWindow().setAttributes(lp);
         }
         syncSystemUi();
-        // 退出口的最终状态由 playbackMode 决定，这里做一次兜底同步
+        // 退出口 / 右上「⋯」的最终状态由播放态与面板态决定，这里做一次兜底同步
         syncExitBtn();
+        syncPanelToggle();
         updateFabFullscreen();
     }
 
@@ -3243,6 +3278,16 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                         currentRate = rate;
                         updateSpeedButton();
                     }
+                }
+            });
+        }
+
+        /** 网页底部「跳过片头 / 片尾」浮层是否可见：决定底部触摸是否让给网页。 */
+        @JavascriptInterface
+        public void onBottomUi(final boolean on) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    bottomWebUi = on;
                 }
             });
         }
