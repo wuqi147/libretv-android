@@ -819,6 +819,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         systemNight = isNightConfig(newConfig);
         boolean eff = effectiveNight();
         if (eff != nightMode) applyNightMode(eff);
+        /* 旋转后面板定宽要按新方向重算（安全区回调也会触发，这里兜底） */
+        updatePlaybackBarWidth();
     }
 
     private void applyNightMode(boolean night) {
@@ -2566,9 +2568,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     FrameLayout.LayoutParams lp =
                             (FrameLayout.LayoutParams) playbackBar.getLayoutParams();
                     lp.bottomMargin = dp(16) + bottom;
-                    lp.leftMargin = dp(12) + left;
-                    lp.rightMargin = dp(12) + right;
+                    /* 两侧不再叠加系统 inset：定宽居中已避开挖孔，横屏侧边
+                       inset（挖孔相机）本来就会把全宽面板推偏溢出 */
+                    lp.leftMargin = 0;
+                    lp.rightMargin = 0;
                     playbackBar.setLayoutParams(lp);
+                    updatePlaybackBarWidth();
                 }
                 if (sheetHost != null) {
                     sheetHost.setPadding(dp(20), dp(18), dp(20), dp(24) + bottom);
@@ -3208,7 +3213,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     /**
-     * 全屏播放控制面板（三行；适中缩小后触摸目标 ≥38dp，横屏矮屏上少挡画面）：
+     * 全屏播放控制面板（三行；触摸目标 ≥36dp，定宽居中不铺满屏幕，横屏矮屏上少挡画面）：
      *  1) 原生 SeekBar：比网页那条几像素高的进度条好拖得多；
      *  2) 播放行：上一集 / -10s / 播放暂停 / +10s / 下一集；
      *  3) 工具行：选集 / 倍速 / 画面 / 投屏 / 更多。
@@ -3219,7 +3224,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackBar = new LinearLayout(this);
         playbackBar.setOrientation(LinearLayout.VERTICAL);
         playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 14));
-        playbackBar.setPadding(dp(10), dp(8), dp(10), dp(8));
+        playbackBar.setPadding(dp(10), dp(6), dp(10), dp(6));
         playbackBar.setVisibility(View.GONE);
         playbackBar.setClickable(true);
         /* 手指落在面板任意位置都推迟自动收起，避免「刚想按就没了」 */
@@ -3240,7 +3245,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackExpandBtn.setTextSize(11);
         playbackExpandBtn.setGravity(Gravity.CENTER);
         playbackExpandBtn.setPadding(dp(10), dp(1), dp(10), dp(1));
-        playbackExpandBtn.setMinHeight(dp(24));
+        playbackExpandBtn.setMinHeight(dp(22));
         playbackExpandBtn.setClickable(true);
         playbackExpandBtn.setFocusable(true);
         playbackExpandBtn.setContentDescription("展开播放工具");
@@ -3278,7 +3283,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             playbackSeek.setThumbTintList(ColorStateList.valueOf(ACCENT));
         } catch (Exception ignored) { }
         playbackSeek.setPadding(dp(10), 0, dp(10), 0);
-        rowSeek.addView(playbackSeek, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        rowSeek.addView(playbackSeek, new LinearLayout.LayoutParams(0, dp(36), 1f));
         playbackBar.addView(rowSeek, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -3402,6 +3407,33 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 播放态系统栏已隐藏，底部只留少量安全边距，画面能多露一截
         lp.setMargins(dp(12), 0, dp(12), dp(16));
         root.addView(playbackBar, lp);
+        updatePlaybackBarWidth();
+    }
+
+    /**
+     * 面板定宽居中：不再全宽铺满。横屏时两侧留白（浮层感，也避开横屏
+     * 挖孔相机的侧边 inset 把面板推偏、溢出屏幕），竖屏接近全宽。
+     * 宽度按当前窗口可用宽度算，旋转时由 onConfigurationChanged 与
+     * 安全区回调重新计算。
+     */
+    private void updatePlaybackBarWidth() {
+        if (playbackBar == null
+                || !(playbackBar.getLayoutParams() instanceof FrameLayout.LayoutParams)) {
+            return;
+        }
+        FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) playbackBar.getLayoutParams();
+        int avail = getResources().getDisplayMetrics().widthPixels;
+        boolean landscape = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        int cap = landscape ? (int) (avail * 0.82f) : (int) (avail * 0.94f);
+        int w = Math.min(cap, avail - dp(24));
+        if (w < dp(240)) w = Math.max(dp(200), avail - dp(24));
+        lp.width = w;
+        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        lp.leftMargin = 0;
+        lp.rightMargin = 0;
+        playbackBar.setLayoutParams(lp);
     }
 
     private void setPanelExpanded(boolean expanded) {
@@ -4094,8 +4126,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         }
         // 5 颗一行：48dp × 5 + 2dp 间距 × 10 = 260dp，320dp 窄屏也放得下
         t.setMinWidth(dp(48));
-        t.setMinHeight(dp(small ? 38 : 44));
-        t.setPadding(dp(4), dp(small ? 6 : 8), dp(4), dp(small ? 6 : 8));
+        t.setMinHeight(dp(small ? 36 : 40));
+        t.setPadding(dp(4), dp(small ? 5 : 7), dp(4), dp(small ? 5 : 7));
         t.setBackground(round(SURFACE2, 10));
         t.setClickable(true);
         t.setFocusable(true);
