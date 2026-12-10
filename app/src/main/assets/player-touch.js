@@ -1051,6 +1051,21 @@
       '  html .art-bottom { padding-left: 6px !important; padding-right: 6px !important; }',
       '  html .art-control-time { font-size: 11px !important; }',
       '  html .art-control-progress { min-height: 30px !important; }',
+      /* 竖屏内嵌空闲隐藏（JS 计时加 ltv-portrait-idle）：按钮行整行收起，
+         播放器底部只留一条迷你进度线。只改 .art-controls 与进度行内边距/
+         transform；绝不给 .art-progress 写 height（会压塌 flex 列，见上方注释），
+         迷你线高度仍由 --art-progress-height 变量决定。 */
+      '  html.ltv-portrait-idle .art-bottom {',
+      '    opacity: 1 !important; visibility: visible !important;',
+      '    pointer-events: none !important; padding: 0 !important;',
+      '    background-image: none !important; }',
+      '  html.ltv-portrait-idle .art-controls { display: none !important; }',
+      '  html.ltv-portrait-idle .art-progress {',
+      '    transform: translateY(0) !important; pointer-events: none !important;',
+      '    padding-top: 0 !important; padding-bottom: 0 !important; }',
+      '  html.ltv-portrait-idle .art-control-progress { min-height: 0 !important; }',
+      '  html.ltv-portrait-idle .art-control-progress::before { display: none !important; }',
+      '  html.ltv-portrait-idle .art-progress-indicator { display: none !important; }',
       '}',
       '@media (orientation: landscape) {',
       '  html[data-ltv-fit="cover"] video,',
@@ -1086,7 +1101,93 @@
     var handler = function () { reportProgress(false); };
     ['timeupdate', 'durationchange', 'loadedmetadata', 'play', 'seeked', 'pause']
       .forEach(function (ev) { try { v.addEventListener(ev, handler); } catch (e) { } });
+    /* 竖屏内嵌空闲隐藏：播放重新计时，暂停撤掉隐藏（控制栏常驻方便操作） */
+    try {
+      v.addEventListener('play', function () { showPortraitControls(); });
+      v.addEventListener('pause', function () {
+        clearPortraitIdleTimer();
+        setPortraitIdle(false);
+      });
+      v.addEventListener('seeked', function () { if (!v.paused) armPortraitIdle(); });
+    } catch (e) { }
+    if (!v.paused) armPortraitIdle();
     reportProgress(true);
+  }
+
+  // ---------------------------------------------------------------- 竖屏内嵌空闲隐藏
+  /* ArtPlayer 的自动隐藏靠鼠标空闲计时，触屏上不触发：竖屏内嵌播放时控制栏
+     （含那条被放大的粗进度条）一直挂在画面上。这里只在「竖屏 + 非全屏 +
+     播放中」时计时隐藏：按钮行整行收起，底部只留迷你进度线；点画面唤回。
+     实现走 html 级类名（与 ltv-panel 同套路，!important 保证不跟 ArtPlayer
+     抢 art-control-show 打架），不挂 MutationObserver（历史上有卡死教训）。 */
+  var PORTRAIT_IDLE_MS = 2500;
+  var portraitIdleTimer = null;
+  var portraitIdleHeld = false;
+
+  function htmlHas(cls) {
+    try { return document.documentElement.classList.contains(cls); } catch (e) { return false; }
+  }
+  function isPortrait() {
+    try { return !!(window.matchMedia && window.matchMedia('(orientation: portrait)').matches); }
+    catch (e) { return false; }
+  }
+  function portraitIdleEligible() {
+    var v = vid();
+    if (!v || v.paused) return false;
+    if (!isPortrait()) return false;
+    if (isFullscreen()) return false;
+    if (htmlHas('ltv-web-controls') || htmlHas('ltv-panel') || htmlHas('ltv-native')) return false;
+    if (q('.art-setting-show')) return false;
+    return true;
+  }
+  function setPortraitIdle(on) {
+    try { document.documentElement.classList.toggle('ltv-portrait-idle', !!on); } catch (e) { }
+    var p = q('.art-video-player');
+    if (p && p.classList) {
+      try {
+        if (on) p.classList.add('art-mini-progress-bar');
+        else p.classList.remove('art-mini-progress-bar');
+      } catch (e) { }
+    }
+  }
+  function clearPortraitIdleTimer() {
+    if (portraitIdleTimer) { clearTimeout(portraitIdleTimer); portraitIdleTimer = null; }
+  }
+  function armPortraitIdle() {
+    clearPortraitIdleTimer();
+    portraitIdleTimer = setTimeout(function () {
+      portraitIdleTimer = null;
+      if (portraitIdleHeld) { armPortraitIdle(); return; }
+      if (portraitIdleEligible()) setPortraitIdle(true);
+    }, PORTRAIT_IDLE_MS);
+  }
+  function showPortraitControls() {
+    setPortraitIdle(false);
+    armPortraitIdle();
+  }
+  function inPlayer(target) {
+    return !!(target && upClass(target, 'art-video-player'));
+  }
+  document.addEventListener('touchstart', function (e) {
+    if (!inPlayer(e.target)) return;
+    if (upClass(e.target, 'art-bottom')) portraitIdleHeld = true;
+    showPortraitControls();
+  }, { passive: true });
+  document.addEventListener('touchend', function (e) {
+    portraitIdleHeld = false;
+    if (inPlayer(e.target)) armPortraitIdle();
+  }, { passive: true });
+  document.addEventListener('touchcancel', function () {
+    portraitIdleHeld = false;
+    armPortraitIdle();
+  }, { passive: true });
+  document.addEventListener('mousemove', function (e) {
+    if (inPlayer(e.target)) showPortraitControls();
+  }, { passive: true });
+
+  function syncPortraitIdle() {
+    /* 旋到横屏（且未进入全屏）时立刻解除隐藏，避免横屏内嵌也被误藏 */
+    if (htmlHas('ltv-portrait-idle') && !isPortrait()) setPortraitIdle(false);
   }
 
   var lastHref = '';
@@ -1130,6 +1231,10 @@
         if (on) document.documentElement.classList.add('ltv-fs');
         else document.documentElement.classList.remove('ltv-fs');
       } catch (e) { }
+      /* 进全屏立刻解除竖屏空闲隐藏（全屏有原生层接管）；退出全屏回到竖屏
+         内嵌时重新开始空闲计时，到时再收起。 */
+      if (on) { clearPortraitIdleTimer(); setPortraitIdle(false); }
+      else armPortraitIdle();
       /* 把网页侧判断写进日志中心：下次若还有人「全屏里什么都没有」，
          这一行会直接说明是网页没判定成全屏，还是原生层没收到。 */
       var lg = bridge('log');
@@ -1141,6 +1246,8 @@
         } catch (e) { }
       }
     }
+
+    syncPortraitIdle();
 
     /* 全屏状态每次 check 都校正一次网页内兜底 UI：
        全屏 -> 显示左上「✕ 退出全屏」，并在 ArtPlayer 控制栏未显示时顶出细进度线。
