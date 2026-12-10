@@ -185,13 +185,18 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private boolean renderingSources = false;
     private String sourceManagerJs = "";
     private String navJs = "";
+    private String historyJs = "";
+
+    /* ---------------- 原生观看历史 ---------------- */
+    private LinearLayout historyOverlay;
+    private LinearLayout historyListBox;
+    private TextView historySummary;
 
     private SharedPreferences prefs;
     private FrameLayout root;
     private LinearLayout mainBox;
     private LinearLayout bottomBar;
     private View navHomeView;
-    private View navSearchView;
     private View navLiveView;
     private View navHistoryView;
     private View navSettingsView;
@@ -780,6 +785,179 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         root.addView(sourceOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    private void buildHistoryOverlay() {
+        historyOverlay = new LinearLayout(this);
+        historyOverlay.setOrientation(LinearLayout.VERTICAL);
+        historyOverlay.setBackgroundColor(BG);
+        historyOverlay.setPadding(dp(16), dp(14), dp(16), dp(12));
+        historyOverlay.setVisibility(View.GONE);
+        historyOverlay.setClickable(true);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("观看历史");
+        title.setTextSize(20);
+        title.setTextColor(TEXT);
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(miniButton("清空历史", new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmClearHistory(); }
+        }));
+        header.addView(miniButton("关闭", new View.OnClickListener() {
+            @Override public void onClick(View v) { hideHistory(); }
+        }));
+        historyOverlay.addView(header);
+
+        historySummary = new TextView(this);
+        historySummary.setText("正在读取观看历史…");
+        historySummary.setTextSize(12);
+        historySummary.setTextColor(TEXT_DIM);
+        historySummary.setPadding(0, dp(6), 0, dp(8));
+        historyOverlay.addView(historySummary);
+
+        ScrollView sv = new ScrollView(this);
+        historyListBox = new LinearLayout(this);
+        historyListBox.setOrientation(LinearLayout.VERTICAL);
+        historyListBox.setPadding(0, 0, 0, dp(8));
+        sv.addView(historyListBox, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        historyOverlay.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        root.addView(historyOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    private void renderHistoryList(JSONObject o) {
+        if (historyListBox == null) return;
+        historyListBox.removeAllViews();
+        JSONArray arr = o.optJSONArray("items");
+        int n = arr == null ? 0 : arr.length();
+        historySummary.setText(n == 0 ? "暂无观看记录" : "共 " + n + " 条，点任意一条继续播放");
+        if (arr == null || n == 0) {
+            TextView hint = new TextView(this);
+            hint.setText("看过的影片会按时间倒序出现在这里。");
+            hint.setTextColor(TEXT_DIM);
+            hint.setTextSize(13);
+            hint.setPadding(dp(8), dp(24), dp(8), dp(8));
+            historyListBox.addView(hint);
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            final JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            final String id = item.optString("id", "");
+            String title = item.optString("title", "未知视频");
+            int ep = item.optInt("episodeIndex", 0);
+            int total = item.optInt("totalEpisodes", 0);
+            double pos = item.optDouble("playbackPosition", 0);
+            double dur = item.optDouble("duration", 0);
+            long ts = item.optLong("timestamp", 0);
+
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(round(SURFACE, 12));
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            card.setClickable(true);
+            card.setFocusable(true);
+            card.setContentDescription("继续播放：" + title);
+            card.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { openHistoryItem(item); }
+            });
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            TextView titleV = new TextView(this);
+            titleV.setText(title);
+            titleV.setTextColor(TEXT);
+            titleV.setTextSize(15);
+            titleV.setSingleLine(true);
+            titleV.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            top.addView(titleV, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            TextView del = miniButton("删除", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (web != null) {
+                        web.evaluateJavascript("window.LtvHistory?LtvHistory.remove("
+                                + JSONObject.quote(id) + ").then(function(j){LtvBridge.onHistoryChanged(j);}):''", null);
+                    }
+                }
+            });
+            top.addView(del);
+            card.addView(top);
+
+            StringBuilder meta = new StringBuilder();
+            if (total > 0) meta.append("第 ").append(ep + 1).append("/").append(total).append(" 集");
+            else meta.append("第 ").append(ep + 1).append(" 集");
+            if (pos > 10) meta.append(" · ").append(fmtTime(pos));
+            if (ts > 0) meta.append(" · ").append(fmtHistoryDate(ts));
+            TextView metaV = new TextView(this);
+            metaV.setText(meta.toString());
+            metaV.setTextColor(TEXT_DIM);
+            metaV.setTextSize(11);
+            metaV.setPadding(0, dp(3), 0, 0);
+            card.addView(metaV);
+
+            if (dur > 0 && pos > 10 && pos < dur * 0.95) {
+                ProgressBar bar = new ProgressBar(this, null,
+                        android.R.attr.progressBarStyleHorizontal);
+                bar.setMax(100);
+                bar.setProgress((int) Math.round(pos * 100.0 / dur));
+                try { bar.setProgressTintList(ColorStateList.valueOf(ACCENT)); } catch (Exception ignored) { }
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(4));
+                blp.topMargin = dp(7);
+                card.addView(bar, blp);
+            }
+
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            clp.bottomMargin = dp(8);
+            historyListBox.addView(card, clp);
+        }
+    }
+
+    private String fmtHistoryDate(long ts) {
+        java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("MM-dd", Locale.CHINA);
+        return f.format(new Date(ts));
+    }
+
+    private void openHistoryItem(JSONObject item) {
+        String base = siteBase();
+        if (base.isEmpty()) { toast("服务尚未就绪"); return; }
+        hideHistory();
+        String u = base + "/watch?source=" + Uri.encode(item.optString("sourceKey", ""))
+                + "&id=" + Uri.encode(item.optString("vodId", ""))
+                + "&index=" + item.optInt("episodeIndex", 0)
+                + "&title=" + Uri.encode(item.optString("title", ""));
+        String src = item.optString("sourceUrl", "");
+        if (!src.isEmpty()) u += "&sourceUrl=" + Uri.encode(src);
+        load(u);
+    }
+
+    private void confirmClearHistory() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("清空全部观看历史？")
+                .setMessage("将删除全部观看记录和续播进度，此操作不可撤销。")
+                .setPositiveButton("清空", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        if (web != null) {
+                            web.evaluateJavascript(
+                                    "window.LtvHistory?LtvHistory.clear()"
+                                            + ".then(function(j){LtvBridge.onHistoryChanged(j);}):''", null);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private TextView miniButton(String text, View.OnClickListener listener) {
@@ -1841,10 +2019,6 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             }
         });
         bottomBar.addView(navHomeView);
-        navSearchView = navButton(R.drawable.ic_search, "搜索", new View.OnClickListener() {
-            @Override public void onClick(View v) { openSearch(); }
-        });
-        bottomBar.addView(navSearchView);
         navLiveView = navButton(R.drawable.ic_live, "直播", new View.OnClickListener() {
             @Override public void onClick(View v) { openLive(); }
         });
@@ -1940,6 +2114,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         buildImmersiveLayer();
         buildPlaybackBar();
         buildSourceManager();
+        buildHistoryOverlay();
         applySafeAreaInsets();
     }
 
@@ -2064,34 +2239,35 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 || u.startsWith(base + "/?") || u.startsWith(base + "/#");
     }
 
-    /** 底栏「搜索」：首页里聚焦搜索框；其它页面先回首页再聚焦。 */
-    private void openSearch() {
-        if (web == null || currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
-        String u = web.getUrl() == null ? "" : web.getUrl();
-        if (!isHomeUrl(u)) { load(siteBase() + "/?focus=search"); return; }
-        web.evaluateJavascript("window.LtvNav?LtvNav.focusSearch():''", new ValueCallback<String>() {
-            @Override public void onReceiveValue(String value) {
-                if (!"ok".equals(jsString(value))) toast("请在页面顶部搜索框输入");
-            }
-        });
-    }
-
     /** 底栏「直播」：直接打开上游 /live 页。 */
     private void openLive() {
         if (currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
         load(siteBase() + "/live");
     }
 
-    /** 底栏「历史」：首页里点「观看历史」；其它页面回首页后自动打开。 */
+    /** 底栏「历史」：打开原生观看历史页，直接读网页 IndexedDB，不依赖点击网页按钮。 */
     private void openHistory() {
         if (web == null || currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
-        String u = web.getUrl() == null ? "" : web.getUrl();
-        if (!isHomeUrl(u)) { load(siteBase() + "/?history=1"); return; }
-        web.evaluateJavascript("window.LtvNav?LtvNav.openHistory():''", new ValueCallback<String>() {
-            @Override public void onReceiveValue(String value) {
-                if (!"ok".equals(jsString(value))) toast("当前页面没有观看历史入口");
-            }
-        });
+        if (playbackMode) hideAdvancedPanel();
+        hideSheet();
+        hideSourceManagerQuiet();
+        historyOverlay.setVisibility(View.VISIBLE);
+        historyOverlay.bringToFront();
+        historySummary.setText("正在读取观看历史…");
+        historyListBox.removeAllViews();
+        web.evaluateJavascript("window.LtvHistory?LtvHistory.list():''", null);
+    }
+
+    private void hideSourceManagerQuiet() {
+        if (sourceOverlay != null) sourceOverlay.setVisibility(View.GONE);
+    }
+
+    private void hideHistory() {
+        if (historyOverlay != null) historyOverlay.setVisibility(View.GONE);
+    }
+
+    private boolean historyVisible() {
+        return historyOverlay != null && historyOverlay.getVisibility() == View.VISIBLE;
     }
 
     private static String fmtTime(double sec) {
@@ -4294,6 +4470,38 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             });
         }
 
+        /** 原生观看历史：history.js 读完 IndexedDB 后回写整表。 */
+        @JavascriptInterface
+        public void onHistory(final String json) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        JSONObject o = new JSONObject(json == null ? "{}" : json);
+                        if (o.optBoolean("ok", false)) {
+                            renderHistoryList(o);
+                        } else if (historySummary != null) {
+                            historySummary.setText("读取失败："
+                                    + o.optString("error", "未知错误"));
+                        }
+                    } catch (JSONException e) {
+                        if (historySummary != null) historySummary.setText("读取历史失败：返回格式错误");
+                    }
+                }
+            });
+        }
+
+        /** 历史增删后：重新拉一次列表刷新界面。 */
+        @JavascriptInterface
+        public void onHistoryChanged(final String json) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (web != null) {
+                        web.evaluateJavascript("window.LtvHistory?LtvHistory.list():''", null);
+                    }
+                }
+            });
+        }
+
         /** 网页底部「跳过片头 / 片尾」浮层是否可见：决定底部触摸是否让给网页。 */
         @JavascriptInterface
         public void onBottomUi(final boolean on) {
@@ -4434,11 +4642,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         try { path = new java.net.URI(u).getPath(); } catch (Exception ignored) { }
         if (path == null) path = "";
         boolean home = isHomeUrl(u);
-        boolean search = home && u.contains("s=");
         boolean live = path.startsWith("/live");
-        boolean history = false;   // 历史页是首页上的弹层，没有独立路由，不强行高亮
-        setNavSelected(navHomeView, home && !search);
-        setNavSelected(navSearchView, search);
+        boolean history = historyVisible();
+        setNavSelected(navHomeView, home && !live);
         setNavSelected(navLiveView, live);
         setNavSelected(navHistoryView, history);
         setNavSelected(navSettingsView, sheetVisible());
@@ -5196,6 +5402,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         exportTemplate = readAsset("export-sources.js");
         sourceManagerJs = readAsset("source-manager.js");
         navJs = readAsset("nav.js");
+        historyJs = readAsset("history.js");
         try {
             JSONObject counts = new JSONObject(readAsset("sources.json"))
                     .getJSONObject("counts");
@@ -5620,6 +5827,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 // 源管理 / 底栏导航的网页侧桥接（幂等，重复注入无害）
                 if (!sourceManagerJs.isEmpty()) web.evaluateJavascript(sourceManagerJs, null);
                 if (!navJs.isEmpty()) web.evaluateJavascript(navJs, null);
+                if (!historyJs.isEmpty()) web.evaluateJavascript(historyJs, null);
                 // 全屏播放增强：重定向原生全屏、放大控件、建立状态上报
                 if (!playerTouchJs.isEmpty() && url.startsWith(siteBase())) {
                     web.evaluateJavascript(playerTouchJs, null);
@@ -5871,6 +6079,14 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             }
             if (sheetVisible()) {
                 hideSheet();
+                return true;
+            }
+            if (historyVisible()) {
+                hideHistory();
+                return true;
+            }
+            if (sourceOverlay != null && sourceOverlay.getVisibility() == View.VISIBLE) {
+                hideSourceManager();
                 return true;
             }
             // 网页控制栏模式下，返回键先收网页栏、回到播放画面，不直接退出全屏
