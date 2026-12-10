@@ -3,6 +3,7 @@ package com.wuqi.libretv;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.ClipboardManager;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -720,8 +721,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
      * 按「目标明暗」构造的 Context：uiMode 强制为指定值。
      * 不直接依赖当前 Resources 的解析结果——系统切换的回调时序、以及
      * 「网页明确主题与系统不一致」时，普通 getColor 都可能取到错误的一套，
-     * 用配置覆盖后的 Context 解析才是确定的。对话框也用它创建，保证
-     * 平台对话框边框跟随实际生效的主题。
+     * 用配置覆盖后的 Context 解析才是确定的。注意这个 Context 不带
+     * Activity 窗口 token，只能用于读资源，不能直接拿去建窗口/对话框
+     * （见 themeContext() 的包装做法）。
      */
     private Context themeContextFor(boolean night) {
         Configuration cfg = new Configuration(getResources().getConfiguration());
@@ -731,8 +733,28 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         return createConfigurationContext(cfg);
     }
 
+    /**
+     * 对话框专用上下文：Resources/Theme 按生效明暗解析，但其余一切
+     * （WindowManager、窗口 token）必须委托 Activity 本身。
+     * 不能直接把 createConfigurationContext(...) 传给 AlertDialog.Builder：
+     * 它是不带 Activity token 的非活动上下文，show() 会抛
+     * BadTokenException 直接崩掉（横屏点「更多」退出即此故）。
+     */
     private Context themeContext() {
-        return themeContextFor(nightMode);
+        final android.content.res.Resources res = themeContextFor(nightMode).getResources();
+        final android.content.res.Resources.Theme theme = res.newTheme();
+        theme.applyStyle(R.style.Theme_LibreTV_AlertDialog, true);
+        return new ContextWrapper(this) {
+            @Override
+            public android.content.res.Resources getResources() {
+                return res;
+            }
+
+            @Override
+            public android.content.res.Resources.Theme getTheme() {
+                return theme;
+            }
+        };
     }
 
     /** 按当前生效明暗解析调色板（DayNight 资源保证深/浅各取对应值）。 */
