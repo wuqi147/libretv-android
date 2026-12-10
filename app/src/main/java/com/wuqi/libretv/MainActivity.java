@@ -24,6 +24,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Base64;
 import android.util.Rational;
 import android.os.Handler;
 import android.os.Looper;
@@ -147,6 +148,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private static final int REQ_FILE = 1001;
     private static final int REQ_IMPORT_FILE = 1002;
     private static final int REQ_EXPORT_FILE = 1003;
+    private static final int REQ_FS_SAVE = 1004;
 
     /*
      * 调色板：不再是编译期常量。启动时按系统明暗从 DayNight 资源
@@ -208,6 +210,13 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private boolean renderingSources = false;
     private String sourceManagerJs = "";
     private String themeSyncJs = "";
+    private String fsPolyfillJs = "";
+    /* 网页下载落盘（fs-polyfill.js）：id -> 已打开输出流 / 目标 Uri。
+       上游最多同时跑 3 个下载任务，各自一个流，互不串扰。 */
+    private final Map<String, OutputStream> fsStreams = new HashMap<String, OutputStream>();
+    private final Map<String, Uri> fsUris = new HashMap<String, Uri>();
+    private String pendingFsId = "";
+    private String pendingFsName = "";
     private String navJs = "";
     private String historyJs = "";
 
@@ -5093,6 +5102,122 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             });
         }
 
+        /**
+         * fs-polyfill.js：网页下载申请保存位置时拉起系统创建文档选择器。
+         * 选定后在 onActivityResult 里打开输出流并回调 __ltvFsResolve，
+         * 用户取消则回调 __ltvFsReject（AbortError）。只接受本站页面。
+         */
+        @JavascriptInterface
+        public void fsSavePick(final String name, final String id) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    String u = web != null ? web.getUrl() : null;
+                    if (u == null || currentUrl.isEmpty() || !u.startsWith(siteBase())
+                            || id == null || id.isEmpty()) {
+                        rejectFs(id);
+                        return;
+                    }
+                    String safe = sanitizeFsName(name);
+                    pendingFsId = id;
+                    pendingFsName = safe;
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType(mimeForFsName(safe));
+                    intent.putExtra(Intent.EXTRA_TITLE, safe);
+                    try {
+                        startActivityForResult(intent, REQ_FS_SAVE);
+                    } catch (Exception e) {
+                        appLog.e("download", "无法打开文件保存器：" + e);
+                        rejectFs(id);
+                    }
+                }
+            });
+        }
+
+        /** fs-polyfill.js：把一个分片（base64）写进对应下载流。桥线程调用，同步返回成败。 */
+        @JavascriptInterface
+        public boolean fsWrite(String id, String base64) {
+            if (id == null || base64 == null || base64.isEmpty()) return false;
+            byte[] data;
+            try {
+                data = Base64.decode(base64, Base64.DEFAULT);
+            } catch (Exception e) {
+                return false;
+            }
+            synchronized (fsStreams) {
+                OutputStream out = fsStreams.get(id);
+                if (out == null) return false;
+                try {
+                    out.write(data);
+                    return true;
+                } catch (Exception e) {
+                    appLog.w("download", "写入下载文件失败：" + e);
+                    return false;
+                }
+            }
+        }
+
+        /** fs-polyfill.js：下载完成，关闭流并保留文件。 */
+        @JavascriptInterface
+        public boolean fsClose(String id) {
+            OutputStream out;
+            synchronized (fsStreams) {
+                out = fsStreams.remove(id);
+                fsUris.remove(id);
+            }
+            if (out == null) return false;
+            try { out.close(); } catch (Exception ignored) { }
+            return true;
+        }
+
+        /** fs-polyfill.js：下载中止，关流并删掉半成品文件。 */
+        @JavascriptInterface
+        public void fsAbort(String id) {
+            OutputStream out;
+            Uri uri;
+            synchronized (fsStreams) {
+                out = fsStreams.remove(id);
+                uri = fsUris.remove(id);
+            }
+            if (out != null) try { out.close(); } catch (Exception ignored) { }
+            if (uri != null) {
+                try { getContentResolver().delete(uri, null, null); }
+                catch (Exception ignored) { }
+            }
+        }
+
+        private void rejectFs(String id) {
+            if (id == null || id.isEmpty()) return;
+            callJs("window.__ltvFsReject && window.__ltvFsReject("
+                    + JSONObject.quote(id) + ",'用户取消了保存')");
+        }
+
+        private String sanitizeFsName(String name) {
+            String s = name == null ? "" : name.trim();
+            s = s.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+            while (s.startsWith(".") || s.startsWith(" ")) s = s.substring(1);
+            if (s.isEmpty() || s.equals("..")) s = "download.mp4";
+            if (s.length() > 180) {
+                int dot = s.lastIndexOf('.');
+                String ext = dot > 0 ? s.substring(dot) : "";
+                s = s.substring(0, Math.max(1, 180 - ext.length())) + ext;
+            }
+            return s;
+        }
+
+        private String mimeForFsName(String name) {
+            String lower = name.toLowerCase(Locale.CHINA);
+            if (lower.endsWith(".mp4")) return "video/mp4";
+            if (lower.endsWith(".mkv")) return "video/x-matroska";
+            if (lower.endsWith(".ts")) return "video/mp2t";
+            if (lower.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+            if (lower.endsWith(".mp3")) return "audio/mpeg";
+            if (lower.endsWith(".m4a")) return "audio/mp4";
+            if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+            if (lower.endsWith(".png")) return "image/png";
+            return "application/octet-stream";
+        }
+
         /** 自检脚本把搜索链路的诊断结果回传，只展示文本，不执行任何操作。 */
         @JavascriptInterface
         public void onDiagnosis(final String text) {
@@ -5930,6 +6055,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         exportTemplate = readAsset("export-sources.js");
         sourceManagerJs = readAsset("source-manager.js");
         themeSyncJs = readAsset("theme-sync.js");
+        fsPolyfillJs = readAsset("fs-polyfill.js");
         navJs = readAsset("nav.js");
         historyJs = readAsset("history.js");
         try {
@@ -6334,6 +6460,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                    同源导航下即使执行时机稍晚也无害，onPageFinished 还有一次兜底。 */
                 if (url == null || currentUrl.isEmpty() || !url.startsWith(siteBase())) return;
                 if (!themeSyncJs.isEmpty()) view.evaluateJavascript(themeSyncJs, null);
+                if (!fsPolyfillJs.isEmpty()) view.evaluateJavascript(fsPolyfillJs, null);
             }
 
             @Override
@@ -6357,6 +6484,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 // 网页主题跟随系统（onPageStarted 已先跑过；被去重/时序漏掉时这里补一次）
                 if (!themeSyncJs.isEmpty() && web != null) {
                     web.evaluateJavascript(themeSyncJs, null);
+                }
+                // 下载保存选择器补丁（同上时机兜底；幂等）
+                if (!fsPolyfillJs.isEmpty() && web != null) {
+                    web.evaluateJavascript(fsPolyfillJs, null);
                 }
                 // 未登录时 /api/search 直接 401，界面表现为「搜不到视频」；这里自动完成校验
                 if (!autoLoginTemplate.isEmpty() && web != null) {
@@ -6525,6 +6656,41 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             }
             return;
         }
+        if (requestCode == REQ_FS_SAVE) {
+            String id = pendingFsId;
+            String name = pendingFsName;
+            pendingFsId = "";
+            pendingFsName = "";
+            if (resultCode == RESULT_OK && data != null && data.getData() != null
+                    && !id.isEmpty()) {
+                Uri uri = data.getData();
+                OutputStream out = null;
+                try {
+                    out = getContentResolver().openOutputStream(uri, "wt");
+                } catch (Exception ignored) {
+                    out = null;
+                }
+                if (out != null) {
+                    synchronized (fsStreams) {
+                        OutputStream old = fsStreams.put(id, out);
+                        if (old != null) try { old.close(); } catch (Exception ignored) { }
+                        fsUris.put(id, uri);
+                    }
+                    appLog.i("download", "下载保存目标已选：" + name);
+                    callJs("window.__ltvFsResolve && window.__ltvFsResolve("
+                            + JSONObject.quote(id) + ")");
+                } else {
+                    appLog.e("download", "打开下载保存文件失败：" + name);
+                    toast("无法打开保存文件");
+                    callJs("window.__ltvFsReject && window.__ltvFsReject("
+                            + JSONObject.quote(id) + ",'打开保存文件失败')");
+                }
+            } else if (!id.isEmpty()) {
+                callJs("window.__ltvFsReject && window.__ltvFsReject("
+                        + JSONObject.quote(id) + ",'用户取消了保存')");
+            }
+            return;
+        }
         if (requestCode == REQ_EXPORT_FILE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null
                     && !pendingExportText.isEmpty()) {
@@ -6686,6 +6852,13 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         cancelControlHide();
         controlHandler.removeCallbacksAndMessages(null);
         if (castDialog != null && castDialog.isShowing()) castDialog.dismiss();
+        synchronized (fsStreams) {
+            for (OutputStream out : fsStreams.values()) {
+                try { out.close(); } catch (Exception ignored) { }
+            }
+            fsStreams.clear();
+            fsUris.clear();
+        }
         if (cast != null) cast.shutdown();
         if (localServer != null) localServer.stop();
         if (filePathCallback != null) {
