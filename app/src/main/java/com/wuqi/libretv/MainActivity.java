@@ -10,6 +10,8 @@ import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.media.AudioManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -21,7 +23,9 @@ import android.os.Bundle;
 import android.util.Rational;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -191,6 +195,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private LinearLayout historyOverlay;
     private LinearLayout historyListBox;
     private TextView historySummary;
+    private EditText historySearch;
+    private JSONArray historyAllItems;
+    private final Map<String, Bitmap> historyPicCache = new HashMap<String, Bitmap>();
 
     private SharedPreferences prefs;
     private FrameLayout root;
@@ -819,6 +826,21 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         historySummary.setPadding(0, dp(6), 0, dp(8));
         historyOverlay.addView(historySummary);
 
+        historySearch = styledEdit("搜索观看历史…");
+        historySearch.setTextSize(14);
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        searchLp.bottomMargin = dp(10);
+        historyOverlay.addView(historySearch, searchLp);
+        historySearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                applyHistoryFilter();
+            }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+
         ScrollView sv = new ScrollView(this);
         historyListBox = new LinearLayout(this);
         historyListBox.setOrientation(LinearLayout.VERTICAL);
@@ -835,14 +857,44 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void renderHistoryList(JSONObject o) {
+        JSONArray arr = o.optJSONArray("items");
+        historyAllItems = arr == null ? new JSONArray() : arr;
+        applyHistoryFilter();
+    }
+
+    private void applyHistoryFilter() {
+        if (historyListBox == null || historyAllItems == null) return;
+        String q = historySearch != null
+                ? historySearch.getText().toString().trim().toLowerCase(Locale.CHINA) : "";
+        JSONArray filtered = new JSONArray();
+        for (int i = 0; i < historyAllItems.length(); i++) {
+            JSONObject it = historyAllItems.optJSONObject(i);
+            if (it == null) continue;
+            if (q.isEmpty()
+                    || it.optString("title", "").toLowerCase(Locale.CHINA).contains(q)) {
+                filtered.put(it);
+            }
+        }
+        renderHistoryItems(filtered);
+    }
+
+    private void renderHistoryItems(JSONArray arr) {
         if (historyListBox == null) return;
         historyListBox.removeAllViews();
-        JSONArray arr = o.optJSONArray("items");
         int n = arr == null ? 0 : arr.length();
-        historySummary.setText(n == 0 ? "暂无观看记录" : "共 " + n + " 条，点任意一条继续播放");
+        int totalAll = historyAllItems == null ? n : historyAllItems.length();
+        String q = historySearch != null
+                ? historySearch.getText().toString().trim() : "";
+        if (historySummary != null) {
+            historySummary.setText(q.isEmpty()
+                    ? (n == 0 ? "暂无观看记录" : "共 " + n + " 条，点任意一条继续播放")
+                    : "找到 " + n + " 条（共 " + totalAll + " 条）");
+        }
         if (arr == null || n == 0) {
             TextView hint = new TextView(this);
-            hint.setText("看过的影片会按时间倒序出现在这里。");
+            hint.setText(q.isEmpty()
+                    ? "看过的影片会按时间倒序出现在这里。"
+                    : "没有匹配「" + q + "」的观看记录");
             hint.setTextColor(TEXT_DIM);
             hint.setTextSize(13);
             hint.setPadding(dp(8), dp(24), dp(8), dp(8));
@@ -874,6 +926,18 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             LinearLayout top = new LinearLayout(this);
             top.setOrientation(LinearLayout.HORIZONTAL);
             top.setGravity(Gravity.CENTER_VERTICAL);
+            String pic = item.optString("pic", "");
+            if (!pic.isEmpty()) {
+                ImageView cover = new ImageView(this);
+                cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                cover.setBackground(round(SURFACE2, 6));
+                cover.setContentDescription("封面：" + title);
+                LinearLayout.LayoutParams coverLp = new LinearLayout.LayoutParams(
+                        dp(40), dp(56));
+                coverLp.rightMargin = dp(10);
+                top.addView(cover, coverLp);
+                loadHistoryPic(pic, cover);
+            }
             TextView titleV = new TextView(this);
             titleV.setText(title);
             titleV.setTextColor(TEXT);
@@ -923,6 +987,58 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             clp.bottomMargin = dp(8);
             historyListBox.addView(card, clp);
         }
+    }
+
+    private void loadHistoryPic(final String url, final ImageView iv) {
+        if (url == null || url.isEmpty()) { iv.setVisibility(View.GONE); return; }
+        Bitmap cached = historyPicCache.get(url);
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            iv.setVisibility(View.VISIBLE);
+            return;
+        }
+        iv.setTag(url);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Bitmap bmp = null;
+                HttpURLConnection c = null;
+                try {
+                    c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(12000);
+                    c.setInstanceFollowRedirects(true);
+                    c.setRequestProperty("User-Agent",
+                            "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+                    InputStream in = c.getInputStream();
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = 2;
+                    bmp = BitmapFactory.decodeStream(in, null, opts);
+                    in.close();
+                } catch (Exception ignored) {
+                    bmp = null;
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+                final Bitmap result = bmp;
+                if (result != null) {
+                    synchronized (historyPicCache) {
+                        if (historyPicCache.size() > 60) historyPicCache.clear();
+                        historyPicCache.put(url, result);
+                    }
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (!url.equals(iv.getTag())) return;
+                        if (result != null) {
+                            iv.setImageBitmap(result);
+                            iv.setVisibility(View.VISIBLE);
+                        } else {
+                            iv.setVisibility(View.GONE);
+                        }
+                    }
+                });
+            }
+        }, "ltv-history-pic").start();
     }
 
     private String fmtHistoryDate(long ts) {
