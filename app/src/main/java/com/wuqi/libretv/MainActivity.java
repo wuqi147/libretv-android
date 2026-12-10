@@ -190,6 +190,14 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private FrameLayout root;
     private LinearLayout mainBox;
     private LinearLayout bottomBar;
+    private View navHomeView;
+    private View navSearchView;
+    private View navLiveView;
+    private View navHistoryView;
+    private View navSettingsView;
+    /** 系统状态栏 / 手势条 inset（px），由窗口 insets 回调更新 */
+    private int statusTopInsetPx = 0;
+    private int bottomInsetPx = 0;
     private WebView web;
     private ProgressBar progress;
     private View scrim;
@@ -1827,23 +1835,29 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT, barHeight));
 
         // 内容优先导航：首页 / 搜索 / 直播 / 历史 / 设置（后退、刷新、日志收进设置与系统返回）
-        bottomBar.addView(navButton(R.drawable.ic_home, "首页", new View.OnClickListener() {
+        navHomeView = navButton(R.drawable.ic_home, "首页", new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (!currentUrl.isEmpty()) load(currentUrl);
+                if (!currentUrl.isEmpty()) load(siteBase());
             }
-        }));
-        bottomBar.addView(navButton(R.drawable.ic_search, "搜索", new View.OnClickListener() {
+        });
+        bottomBar.addView(navHomeView);
+        navSearchView = navButton(R.drawable.ic_search, "搜索", new View.OnClickListener() {
             @Override public void onClick(View v) { openSearch(); }
-        }));
-        bottomBar.addView(navButton(R.drawable.ic_live, "直播", new View.OnClickListener() {
+        });
+        bottomBar.addView(navSearchView);
+        navLiveView = navButton(R.drawable.ic_live, "直播", new View.OnClickListener() {
             @Override public void onClick(View v) { openLive(); }
-        }));
-        bottomBar.addView(navButton(R.drawable.ic_history, "历史", new View.OnClickListener() {
+        });
+        bottomBar.addView(navLiveView);
+        navHistoryView = navButton(R.drawable.ic_history, "历史", new View.OnClickListener() {
             @Override public void onClick(View v) { openHistory(); }
-        }));
-        bottomBar.addView(navButton(R.drawable.ic_settings, "设置", new View.OnClickListener() {
+        });
+        bottomBar.addView(navHistoryView);
+        navSettingsView = navButton(R.drawable.ic_settings, "设置", new View.OnClickListener() {
             @Override public void onClick(View v) { showSheet(); }
-        }));
+        });
+        bottomBar.addView(navSettingsView);
+        updateNavSelection(null);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -1938,6 +1952,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 int bottom = insets.getSystemWindowInsetBottom();
                 int left = insets.getSystemWindowInsetLeft();
                 int right = insets.getSystemWindowInsetRight();
+                statusTopInsetPx = insets.getSystemWindowInsetTop();
+                bottomInsetPx = bottom;
+                updateMainTopPadding();
                 if (bottomBar != null) {
                     bottomBar.setPadding(0, dp(2), 0, dp(2) + bottom);
                     ViewGroup.LayoutParams lp = bottomBar.getLayoutParams();
@@ -1961,12 +1978,37 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     sheetHost.setPadding(dp(20), dp(18), dp(20), dp(24) + bottom);
                 }
                 if (sourceOverlay != null) {
-                    sourceOverlay.setPadding(dp(16), dp(14), dp(16), dp(12) + bottom);
+                    sourceOverlay.setPadding(dp(16), dp(14) + statusTopInsetPx,
+                            dp(16), dp(12) + bottom);
                 }
                 return insets;
             }
         });
         root.requestApplyInsets();
+    }
+
+    /**
+     * 顶部避让：浏览态给主内容区加状态栏高度的顶部内边距，页面不再被状态栏遮挡；
+     * 沉浸 / 全屏播放 / 原生全屏时撤掉内边距，保持视频铺满。
+     */
+    private void updateMainTopPadding() {
+        boolean hideBars = immersive || playbackMode || customView != null;
+        int top = hideBars ? 0 : statusTopInsetPx;
+        if (mainBox != null) mainBox.setPadding(0, top, 0, 0);
+        if (progress != null
+                && progress.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp =
+                    (FrameLayout.LayoutParams) progress.getLayoutParams();
+            lp.topMargin = top;
+            progress.setLayoutParams(lp);
+        }
+        if (overlay != null) {
+            overlay.setPadding(dp(24), dp(24) + top, dp(24), dp(24));
+        }
+        if (sourceOverlay != null && !hideBars) {
+            sourceOverlay.setPadding(dp(16), dp(14) + top,
+                    dp(16), dp(12) + bottomInsetPx);
+        }
     }
 
     private void updateFabFullscreen() {
@@ -1998,9 +2040,26 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         }
     }
 
+    /** 从任意完整 URL 推导站点根地址（scheme://authority）。 */
+    private static String rootOf(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            java.net.URI u = new java.net.URI(url);
+            if (u.getScheme() != null && u.getAuthority() != null) {
+                return u.getScheme() + "://" + u.getAuthority();
+            }
+        } catch (Exception ignored) { }
+        return url.replaceAll("/+$", "");
+    }
+
+    private String siteBase() {
+        return rootOf(currentUrl);
+    }
+
     private boolean isHomeUrl(String u) {
         if (u == null || currentUrl.isEmpty()) return false;
-        String base = currentUrl.replaceAll("/+$", "");
+        String base = siteBase();
+        if (base.isEmpty()) return false;
         return u.equals(base) || u.equals(base + "/")
                 || u.startsWith(base + "/?") || u.startsWith(base + "/#");
     }
@@ -2009,7 +2068,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private void openSearch() {
         if (web == null || currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
         String u = web.getUrl() == null ? "" : web.getUrl();
-        if (!isHomeUrl(u)) { load(currentUrl + "/?focus=search"); return; }
+        if (!isHomeUrl(u)) { load(siteBase() + "/?focus=search"); return; }
         web.evaluateJavascript("window.LtvNav?LtvNav.focusSearch():''", new ValueCallback<String>() {
             @Override public void onReceiveValue(String value) {
                 if (!"ok".equals(jsString(value))) toast("请在页面顶部搜索框输入");
@@ -2020,14 +2079,14 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     /** 底栏「直播」：直接打开上游 /live 页。 */
     private void openLive() {
         if (currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
-        load(currentUrl + "/live");
+        load(siteBase() + "/live");
     }
 
     /** 底栏「历史」：首页里点「观看历史」；其它页面回首页后自动打开。 */
     private void openHistory() {
         if (web == null || currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
         String u = web.getUrl() == null ? "" : web.getUrl();
-        if (!isHomeUrl(u)) { load(currentUrl + "/?history=1"); return; }
+        if (!isHomeUrl(u)) { load(siteBase() + "/?history=1"); return; }
         web.evaluateJavascript("window.LtvNav?LtvNav.openHistory():''", new ValueCallback<String>() {
             @Override public void onReceiveValue(String value) {
                 if (!"ok".equals(jsString(value))) toast("当前页面没有观看历史入口");
@@ -3987,6 +4046,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
+        updateMainTopPadding();
     }
 
     /** 页面脚本用它上报全屏状态；只切 UI，不读取任何本地数据。 */
@@ -3996,12 +4056,12 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     String u = web != null ? web.getUrl() : null;
-                    if (u == null || currentUrl.isEmpty() || !u.startsWith(currentUrl)) {
+                    if (u == null || currentUrl.isEmpty() || !u.startsWith(siteBase())) {
                         /* 之前这里静默 return —— 全屏明明是网页报的，却被丢掉之后
                            原生层永远不进播放态，表现就是「全屏里什么都没有」。
                            现在把丢弃原因写进日志，下次排障不用再猜。 */
                         appLog.w("player", "全屏上报被丢弃 on=" + on + " url=" + u
-                                + " base=" + currentUrl);
+                                + " base=" + siteBase());
                         return;
                     }
                     appLog.i("player", "网页上报全屏状态 " + on + " url=" + u);
@@ -4348,6 +4408,40 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         box.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         return box;
+    }
+
+    private void setNavSelected(View box, boolean selected) {
+        if (box == null) return;
+        box.setSelected(selected);
+        if (box instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) box;
+            if (g.getChildCount() >= 2) {
+                View icon = g.getChildAt(0);
+                View label = g.getChildAt(1);
+                if (icon instanceof ImageView) {
+                    ((ImageView) icon).setColorFilter(selected ? ACCENT : TEXT);
+                }
+                if (label instanceof TextView) {
+                    ((TextView) label).setTextColor(selected ? ACCENT : TEXT_DIM);
+                }
+            }
+        }
+    }
+
+    private void updateNavSelection(String url) {
+        String u = url != null ? url : (web != null && web.getUrl() != null ? web.getUrl() : "");
+        String path = "";
+        try { path = new java.net.URI(u).getPath(); } catch (Exception ignored) { }
+        if (path == null) path = "";
+        boolean home = isHomeUrl(u);
+        boolean search = home && u.contains("s=");
+        boolean live = path.startsWith("/live");
+        boolean history = false;   // 历史页是首页上的弹层，没有独立路由，不强行高亮
+        setNavSelected(navHomeView, home && !search);
+        setNavSelected(navSearchView, search);
+        setNavSelected(navLiveView, live);
+        setNavSelected(navHistoryView, history);
+        setNavSelected(navSettingsView, sheetVisible());
     }
 
     private EditText styledEdit(String hint) {
@@ -4987,6 +5081,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         sheetHost.setVisibility(View.VISIBLE);
         sheetHost.setTranslationY(dp(320));
         sheetHost.animate().translationY(0).setDuration(220).start();
+        updateNavSelection(null);
     }
 
     private void hideSheet() {
@@ -4996,6 +5091,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     @Override public void run() {
                         sheetHost.setVisibility(View.GONE);
                         scrim.setVisibility(View.GONE);
+                        updateNavSelection(null);
                     }
                 }).start();
     }
@@ -5134,7 +5230,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
      */
     private void maybeInjectPreset(String url, boolean force) {
         if (presetJson.isEmpty() || injectTemplate.isEmpty() || web == null) return;
-        if (!force && (currentUrl.isEmpty() || !url.startsWith(currentUrl))) return;
+        if (!force && (currentUrl.isEmpty() || !url.startsWith(siteBase()))) return;
         // 服务端已下发预置源时，页面会自动勾选 env_*；再往 localStorage 注入一份
         // 会变成 47+47 条重复，/api/search 的 slice(0,50) 反而把可用源挤掉。
         if (!force && serverEnvSourceCount > 0) {
@@ -5169,8 +5265,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
      * 按服务地址缓存结果；切换本地/外部模式、改端口会重新探测。
      * 探测失败按「无预置源」处理，自动回落到 localStorage 注入兜底。
      */
-    private void probeEnvSources(final String base) {
-        if (base == null || base.isEmpty() || base.equals(probedUrl)) return;
+    private void probeEnvSources(final String url) {
+        final String base = rootOf(url);
+        if (base.isEmpty() || base.equals(probedUrl)) return;
         probedUrl = base;
         serverEnvSourceCount = -1;
         new Thread(new Runnable() {
@@ -5496,9 +5593,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                // 放宽为「同 origin 即可」：密码页 / 重定向后 view.getUrl() 可能与 url 不一致，
-                // 严格相等会让注入被跳过，源就补不回来。
-                if (url == null || currentUrl.isEmpty() || !url.startsWith(currentUrl)) return;
+                updateNavSelection(url);
+                // 放宽为「同 origin 即可」：siteBase() 从当前地址取 authority，
+                // 子路由（如 /live）也不会把后续注入误判为外站而跳过。
+                if (url == null || currentUrl.isEmpty() || !url.startsWith(siteBase())) return;
                 /* WebView 对同一次导航会回调多次 onPageFinished（主框架 + 子框架 / 内部重定向），
                    日志里能看到同一 URL 相隔 13ms 连报两三次。每报一次就把整条注入链
                    （自动登录 + 源合并 + 移动端样式 + 播放增强）重跑一遍，其中源合并要
@@ -5523,7 +5621,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 if (!sourceManagerJs.isEmpty()) web.evaluateJavascript(sourceManagerJs, null);
                 if (!navJs.isEmpty()) web.evaluateJavascript(navJs, null);
                 // 全屏播放增强：重定向原生全屏、放大控件、建立状态上报
-                if (!playerTouchJs.isEmpty() && url.startsWith(currentUrl)) {
+                if (!playerTouchJs.isEmpty() && url.startsWith(siteBase())) {
                     web.evaluateJavascript(playerTouchJs, null);
                     // 不再强制显示网页控制栏：showControls() 会把 art-bottom 钉在画面上，
                     // 也正是「关不掉、点不到进度」的来源。显隐交回 ArtPlayer，全屏态由

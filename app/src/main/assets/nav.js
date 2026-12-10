@@ -15,7 +15,11 @@
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       if (!visible(el)) continue;
-      var t = (el.textContent || '').replace(/\s+/g, '');
+      /* 图标按钮没有可见文字，要同时看 aria-label / title（如「观看历史」是只有图标的按钮） */
+      var t = (el.textContent || '') + ' '
+          + (el.getAttribute('aria-label') || '') + ' '
+          + (el.getAttribute('title') || '');
+      t = t.replace(/\s+/g, '');
       if (t.indexOf(kw) >= 0) {
         try { el.click(); return true; } catch (e) { }
       }
