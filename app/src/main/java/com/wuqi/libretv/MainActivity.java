@@ -2184,6 +2184,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             sourceOverlay.setPadding(dp(16), dp(14) + top,
                     dp(16), dp(12) + bottomInsetPx);
         }
+        if (historyOverlay != null && !hideBars) {
+            historyOverlay.setPadding(dp(16), dp(14) + top,
+                    dp(16), dp(12) + bottomInsetPx);
+        }
     }
 
     private void updateFabFullscreen() {
@@ -2251,6 +2255,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         if (playbackMode) hideAdvancedPanel();
         hideSheet();
         hideSourceManagerQuiet();
+        updateMainTopPadding();
         historyOverlay.setVisibility(View.VISIBLE);
         historyOverlay.bringToFront();
         historySummary.setText("正在读取观看历史…");
