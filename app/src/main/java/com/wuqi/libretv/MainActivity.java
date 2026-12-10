@@ -2,6 +2,7 @@ package com.wuqi.libretv;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.ClipboardManager;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -16,6 +17,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -45,6 +48,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -85,7 +89,7 @@ import java.util.Map;
  *
  * 移动端设计要点：
  *  - 去掉常驻地址栏，改用底部 6 个大触摸目标导航栏（图标 + 文字），日志独立入口常驻可见
- *  - 深色主题、圆角卡片、底部弹出式设置面板，单手可达
+ *  - 跟随系统深/浅的主题、圆角卡片、底部弹出式设置面板，单手可达
  *  - 首次引导 / 连接失败用同一张卡片，按钮 ≥48dp
  *  - 沉浸模式（隐藏底栏与状态栏）看片，浮动按钮一键恢复
  *  - 文件选择、下载、外部链接、桌面模式、移动页面适配
@@ -143,13 +147,27 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private static final int REQ_IMPORT_FILE = 1002;
     private static final int REQ_EXPORT_FILE = 1003;
 
-    private static final int BG = 0xFF0F1115;
-    private static final int SURFACE = 0xFF1B1F27;
-    private static final int SURFACE2 = 0xFF252B36;
-    private static final int ACCENT = 0xFF4C8BF5;
-    private static final int TEXT = 0xFFF2F4F8;
-    private static final int TEXT_DIM = 0xFF98A2B3;
-    private static final int DANGER = 0xFFFF7B7B;
+    /*
+     * 调色板：不再是编译期常量。启动时按系统明暗从 DayNight 资源
+     * （values/colors.xml 与 values-night/colors.xml）解析，系统切换时由
+     * onConfigurationChanged 原地重刷已建好的界面——这样切换明暗不用
+     * 重建 Activity、不用重载网页，播放中的视频也不会中断。
+     * 深色取值与旧版写死的颜色完全一致，深色模式下观感不变。
+     */
+    /** 设备当前系统明暗（onConfigurationChanged 维护） */
+    private boolean systemNight = false;
+    /** 原生界面实际生效的明暗：网页明确选过深/浅时与网页一致，否则跟系统 */
+    private boolean nightMode = false;
+    /** 网页主题偏好（theme-sync.js 经桥上报：dark/light/system） */
+    private String webThemePref = "system";
+    private int BG;
+    private int SURFACE;
+    private int SURFACE2;
+    private int ACCENT;
+    private int TEXT;
+    private int TEXT_DIM;
+    private int DANGER;
+    private int COLOR_OK;
 
     /**
      * 移动端页面适配：防横向溢出 + 竖屏播放器满宽（去掉桌面栅格的 px-4 与圆角）。
@@ -188,6 +206,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private boolean sourcesDirty = false;
     private boolean renderingSources = false;
     private String sourceManagerJs = "";
+    private String themeSyncJs = "";
     private String navJs = "";
     private String historyJs = "";
 
@@ -203,6 +222,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private FrameLayout root;
     private LinearLayout mainBox;
     private LinearLayout bottomBar;
+    private View dividerView;
     private View navHomeView;
     private View navLiveView;
     private View navHistoryView;
@@ -410,6 +430,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         effectivePassword = resolvePassword();
         localServer = new LocalServer(this, this);
         cast = new DlnaCast(this);
+        // 必须在任何界面构建之前按系统明暗解析调色板（冷启动浅色模式同样生效）
+        systemNight = isNightConfig(getResources().getConfiguration());
+        nightMode = systemNight;
+        resolvePalette();
         loadPreset();
         playerTouchJs = readAsset("player-touch.js");
         buildUi();
@@ -418,10 +442,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 音量键默认调媒体音量，而不是铃声音量
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            getWindow().setStatusBarColor(BG);
-            getWindow().setNavigationBarColor(SURFACE);
-        }
+        applySystemBarColors();
 
         if (localMode) {
             startLocalService();
@@ -649,7 +670,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 ? "（本地服务未启动）\n\n本体检只对「手机本地服务」有效；连接电脑服务时请在电脑端排查。"
                 : localServer.envProbeText();
         appLog.i("probe", "查看 Node 运行环境体检：\n" + report);
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("Node 运行环境体检")
                 .setMessage(report)
                 .setPositiveButton("关闭", null)
@@ -670,7 +691,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         String s = localServer == null ? "" : localServer.logTail();
         if (s.trim().isEmpty()) s = "（暂无日志，本地服务可能尚未启动）";
         if (s.length() > 6000) s = s.substring(s.length() - 6000);
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("本地服务日志")
                 .setMessage(s)
                 .setPositiveButton("关闭", null)
@@ -688,12 +709,258 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         return d;
     }
 
+    // ---------------------------------------------------------------- 系统明暗主题
+
+    private static boolean isNightConfig(Configuration c) {
+        return c != null && (c.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /**
+     * 按「目标明暗」构造的 Context：uiMode 强制为指定值。
+     * 不直接依赖当前 Resources 的解析结果——系统切换的回调时序、以及
+     * 「网页明确主题与系统不一致」时，普通 getColor 都可能取到错误的一套，
+     * 用配置覆盖后的 Context 解析才是确定的。对话框也用它创建，保证
+     * 平台对话框边框跟随实际生效的主题。
+     */
+    private Context themeContextFor(boolean night) {
+        Configuration cfg = new Configuration(getResources().getConfiguration());
+        cfg.uiMode = (cfg.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
+                | (night ? Configuration.UI_MODE_NIGHT_YES
+                        : Configuration.UI_MODE_NIGHT_NO);
+        return createConfigurationContext(cfg);
+    }
+
+    private Context themeContext() {
+        return themeContextFor(nightMode);
+    }
+
+    /** 按当前生效明暗解析调色板（DayNight 资源保证深/浅各取对应值）。 */
+    private void resolvePalette() {
+        Context ctx = themeContextFor(nightMode);
+        android.content.res.Resources r = ctx.getResources();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            BG = r.getColor(R.color.ltv_bg, ctx.getTheme());
+            SURFACE = r.getColor(R.color.ltv_surface, ctx.getTheme());
+            SURFACE2 = r.getColor(R.color.ltv_surface2, ctx.getTheme());
+            ACCENT = r.getColor(R.color.ltv_accent, ctx.getTheme());
+            TEXT = r.getColor(R.color.ltv_text, ctx.getTheme());
+            TEXT_DIM = r.getColor(R.color.ltv_text_dim, ctx.getTheme());
+            DANGER = r.getColor(R.color.ltv_danger, ctx.getTheme());
+            COLOR_OK = r.getColor(R.color.ltv_ok, ctx.getTheme());
+        } else {
+            BG = r.getColor(R.color.ltv_bg);
+            SURFACE = r.getColor(R.color.ltv_surface);
+            SURFACE2 = r.getColor(R.color.ltv_surface2);
+            ACCENT = r.getColor(R.color.ltv_accent);
+            TEXT = r.getColor(R.color.ltv_text);
+            TEXT_DIM = r.getColor(R.color.ltv_text_dim);
+            DANGER = r.getColor(R.color.ltv_danger);
+            COLOR_OK = r.getColor(R.color.ltv_ok);
+        }
+    }
+
+    /** 实际生效的明暗：网页明确选过深/浅时与网页一致，否则跟系统。 */
+    private boolean effectiveNight() {
+        if ("dark".equals(webThemePref)) return true;
+        if ("light".equals(webThemePref)) return false;
+        return systemNight;
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return (color & 0x00FFFFFF) | (alpha << 24);
+    }
+
+    /** 系统栏颜色与图标明暗跟随主题：浅色模式下状态栏图标须为深色才看得见。 */
+    private void applySystemBarColors() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(SURFACE);
+        View decor = getWindow().getDecorView();
+        int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        int flags = decor.getSystemUiVisibility();
+        decor.setSystemUiVisibility(nightMode ? (flags & ~light) : (flags | light));
+    }
+
+    /**
+     * Manifest 已声明 uiMode 不重建 Activity：系统切换深/浅时走到这里，
+     * 只原地重刷颜色，不重建界面、不重载网页（播放中也不中断）。
+     * 之后任何新建视图（列表重渲、对话框、底栏选中态）都直接取新调色板。
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        systemNight = isNightConfig(newConfig);
+        boolean eff = effectiveNight();
+        if (eff != nightMode) applyNightMode(eff);
+    }
+
+    private void applyNightMode(boolean night) {
+        int oBg = BG, oSurface = SURFACE, oSurface2 = SURFACE2, oAccent = ACCENT;
+        int oText = TEXT, oTextDim = TEXT_DIM, oDanger = DANGER, oOk = COLOR_OK;
+        nightMode = night;
+        resolvePalette();
+
+        Map<Integer, Integer> map = new HashMap<Integer, Integer>();
+        map.put(oBg, BG);
+        map.put(oSurface, SURFACE);
+        map.put(oSurface2, SURFACE2);
+        map.put(oAccent, ACCENT);
+        map.put(oText, TEXT);
+        map.put(oTextDim, TEXT_DIM);
+        map.put(oDanger, DANGER);
+        map.put(oOk, COLOR_OK);
+        map.put(withAlpha(oSurface, 0xE6), withAlpha(SURFACE, 0xE6));
+        map.put(withAlpha(oSurface2, 0xCC), withAlpha(SURFACE2, 0xCC));
+        map.put(withAlpha(oAccent, 0xDD), withAlpha(ACCENT, 0xDD));
+        /* 旧版构建的视图里写死过的字面量（新构建已全部改为调色板派生值） */
+        map.put(0xCC2A3140, withAlpha(SURFACE2, 0xCC));
+        map.put(0xE61B1F27, withAlpha(SURFACE, 0xE6));
+        map.put(0xDD4C8BF5, withAlpha(ACCENT, 0xDD));
+        map.put(0xFF20262F, SURFACE2);
+        map.put(0xFF5BD68A, COLOR_OK);
+        map.put(0xFFFF7B7B, DANGER);
+
+        /* 主界面整棵树（底栏、设置面板、源管理、历史、连接卡、播放面板都在其中） */
+        remapPaletteInTree(root, map);
+        /* 正在显示的原生对话框不在 root 树上，单独重刷其内容视图 */
+        if (logDialog != null && logDialog.isShowing() && logDialog.getWindow() != null) {
+            remapPaletteInTree(logDialog.getWindow().getDecorView(), map);
+        }
+        if (castDialog != null && castDialog.isShowing() && castDialog.getWindow() != null) {
+            remapPaletteInTree(castDialog.getWindow().getDecorView(), map);
+        }
+
+        /* 常驻框架显式重设（树重刷是兜底，这里保证底栏等常驻面绝不漏刷） */
+        if (root != null) root.setBackgroundColor(BG);
+        if (bottomBar != null) bottomBar.setBackgroundColor(SURFACE);
+        if (dividerView != null) dividerView.setBackgroundColor(SURFACE2);
+        if (overlay != null) overlay.setBackgroundColor(BG);
+        if (sourceOverlay != null) sourceOverlay.setBackgroundColor(BG);
+        if (historyOverlay != null) historyOverlay.setBackgroundColor(BG);
+        if (sheetHost != null) sheetHost.setBackground(round(SURFACE, 18));
+        if (fabRestore != null) fabRestore.setBackground(round(withAlpha(SURFACE2, 0xCC), 18));
+        if (fabFullscreen != null) fabFullscreen.setBackground(round(withAlpha(ACCENT, 0xDD), 16));
+        if (playbackBar != null) playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 16));
+        if (web != null) web.setBackgroundColor(BG);
+        try {
+            if (progress != null) progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        } catch (Exception ignored) { }
+        try {
+            if (playbackSeek != null) {
+                playbackSeek.setProgressTintList(ColorStateList.valueOf(ACCENT));
+                playbackSeek.setThumbTintList(ColorStateList.valueOf(ACCENT));
+            }
+        } catch (Exception ignored) { }
+        applySystemBarColors();
+        updateNavSelection(null);
+        /* 底栏图标用 colorFilter 上色，树重刷覆盖不到，靠上一步按新调色板重设 */
+        callJs("window.__ltvThemeSync && window.__ltvThemeSync()");
+        if (appLog != null) {
+            appLog.i("theme", "切换到" + (night ? "深色" : "浅色") + "主题"
+                    + "（系统" + (systemNight ? "深色" : "浅色") + " · 网页偏好=" + webThemePref + "）");
+        }
+    }
+
+    /**
+     * 按「旧调色板色值 → 新调色板色值」重刷已构建视图的文字色、提示色、
+     * 纯色背景与控件 tint。不在映射内的颜色（白字、压在视频上的半透明黑、
+     * 绿色品牌按钮等）保持不变——它们在深浅两色下都成立。
+     */
+    private void remapPaletteInTree(View v, Map<Integer, Integer> map) {
+        if (v == null) return;
+        try {
+            Drawable bgd = v.getBackground();
+            if (bgd instanceof ColorDrawable) {
+                Integer n = map.get(((ColorDrawable) bgd).getColor());
+                if (n != null) v.setBackgroundColor(n);
+            } else if (bgd instanceof GradientDrawable) {
+                Integer c = solidColorOf((GradientDrawable) bgd);
+                Integer n = c == null ? null : map.get(c);
+                if (n != null) ((GradientDrawable) bgd).setColor(n);
+            }
+        } catch (Exception ignored) { }
+        if (v instanceof TextView) {
+            TextView tv = (TextView) v;
+            try {
+                Integer n = map.get(tv.getCurrentTextColor());
+                if (n != null) tv.setTextColor(n);
+            } catch (Exception ignored) { }
+            if (v instanceof EditText) {
+                try {
+                    Integer n = map.get(((EditText) v).getCurrentHintTextColor());
+                    if (n != null) ((EditText) v).setHintTextColor(n);
+                } catch (Exception ignored) { }
+            }
+        }
+        if (v instanceof CompoundButton) {
+            try {
+                ColorStateList tl = ((CompoundButton) v).getButtonTintList();
+                if (tl != null) {
+                    Integer n = map.get(tl.getDefaultColor());
+                    if (n != null) {
+                        ((CompoundButton) v).setButtonTintList(ColorStateList.valueOf(n));
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+        if (v instanceof ProgressBar) {
+            try {
+                ColorStateList tl = ((ProgressBar) v).getProgressTintList();
+                if (tl != null) {
+                    Integer n = map.get(tl.getDefaultColor());
+                    if (n != null) {
+                        ((ProgressBar) v).setProgressTintList(ColorStateList.valueOf(n));
+                    }
+                }
+            } catch (Exception ignored) { }
+            if (v instanceof SeekBar) {
+                try {
+                    ColorStateList tl = ((SeekBar) v).getThumbTintList();
+                    if (tl != null) {
+                        Integer n = map.get(tl.getDefaultColor());
+                        if (n != null) {
+                            ((SeekBar) v).setThumbTintList(ColorStateList.valueOf(n));
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                remapPaletteInTree(g.getChildAt(i), map);
+            }
+        }
+    }
+
+    /** 取纯色 GradientDrawable 的颜色：API 24+ 直接读；更低版本画到 1x1 位图读像素。 */
+    private Integer solidColorOf(GradientDrawable d) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                ColorStateList cs = d.getColor();
+                return cs == null ? null : cs.getDefaultColor();
+            }
+        } catch (Exception ignored) { }
+        try {
+            d.setBounds(0, 0, 1, 1);
+            Bitmap bmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+            d.draw(new Canvas(bmp));
+            int px = bmp.getPixel(0, 0);
+            bmp.recycle();
+            return px;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     // ---------------------------------------------------------------- 源导入 / 导出
 
     private void showSourceMenu() {
         final CharSequence[] items = {"导出当前源配置", "导入（合并到现有源）",
                 "导入（替换现有源）", "取消"};
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("源管理")
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
@@ -777,7 +1044,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         }), al2);
         actions2.addView(miniButton("测活说明", new View.OnClickListener() {
             @Override public void onClick(View v) {
-                new android.app.AlertDialog.Builder(MainActivity.this)
+                new android.app.AlertDialog.Builder(themeContext())
                         .setTitle("关于测活")
                         .setMessage("测活会用关键词 test 向每个源发一次真实搜索请求。\n\n"
                                 + "绿色 ✓ 表示可用，红色 ✗ 表示超时或失败。\n"
@@ -1070,7 +1337,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void confirmClearHistory() {
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("清空全部观看历史？")
                 .setMessage("将删除全部观看记录和续播进度，此操作不可撤销。")
                 .setPositiveButton("清空", new DialogInterface.OnClickListener() {
@@ -1269,7 +1536,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void confirmRemoveSource(final String key, String name) {
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("删除源")
                 .setMessage("确定删除「" + name + "」吗？\n删除后不再参与搜索，可重新添加。")
                 .setPositiveButton("删除", new DialogInterface.OnClickListener() {
@@ -1335,7 +1602,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         box.addView(detail);
         box.addView(adult);
 
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(themeContext())
                 .setTitle(edit ? "编辑点播源" : "添加点播源")
                 .setView(box)
                 .setPositiveButton("保存", null)
@@ -1496,7 +1763,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
     private void showImportPicker(final boolean replace) {
         final CharSequence[] items = {"从文件导入", "从剪贴板导入", "从订阅地址导入", "取消"};
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle(replace ? "导入并替换现有源" : "导入并合并到现有源")
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
@@ -1548,7 +1815,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         input.setHint("https://example.com/sources.json");
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("从订阅地址导入")
                 .setMessage("支持 LibreTV-SourceList、裸数组、TVBOX 配置或完整快照。")
                 .setView(input)
@@ -1613,7 +1880,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
     /** 订阅拉取失败：给出具体原因与重试，而不是只弹一条 Toast。 */
     private void showSubscriptionError(final String url, final boolean replace, String error) {
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("订阅拉取失败")
                 .setMessage((error == null || error.isEmpty() ? "网络连接失败" : error)
                         + "\n\n常见原因：\n"
@@ -1850,7 +2117,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         slp.topMargin = dp(8);
         box.addView(scroll, slp);
 
-        logDialog = new android.app.AlertDialog.Builder(this)
+        logDialog = new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("日志中心 · 可分享")
                 .setView(box)
                 .setPositiveButton("关闭", null)
@@ -1986,7 +2253,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void confirmClearLog() {
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("清空日志")
                 .setMessage("将删除已保存的应用日志，此操作不可恢复。Node 服务原始日志与体检报告不受影响。")
                 .setPositiveButton("清空", new DialogInterface.OnClickListener() {
@@ -2005,7 +2272,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
     private void chooseExportTarget(final String text, final String name, final String label) {
         final CharSequence[] items = {"保存到文件", "复制到剪贴板", "分享文本"};
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("导出" + label)
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
@@ -2129,9 +2396,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setBackgroundColor(SURFACE);
         bottomBar.setPadding(0, dp(2), 0, dp(2));
-        View divider = new View(this);
-        divider.setBackgroundColor(SURFACE2);
-        mainBox.addView(divider, new LinearLayout.LayoutParams(
+        dividerView = new View(this);
+        dividerView.setBackgroundColor(SURFACE2);
+        mainBox.addView(dividerView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 1));
         int barHeight = dp(getResources().getConfiguration().orientation
                 == android.content.res.Configuration.ORIENTATION_LANDSCAPE ? 50 : 62);
@@ -2162,6 +2429,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
+        try { progress.setProgressTintList(ColorStateList.valueOf(ACCENT)); }
+        catch (Exception ignored) { }
         progress.setVisibility(View.GONE);
         FrameLayout.LayoutParams progressLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP);
@@ -2174,7 +2443,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         fabRestore.setText("显示工具栏");
         fabRestore.setTextColor(TEXT);
         fabRestore.setTextSize(13);
-        fabRestore.setBackground(round(0xCC2A3140, 18));
+        fabRestore.setBackground(round(withAlpha(SURFACE2, 0xCC), 18));
         fabRestore.setPadding(dp(16), dp(9), dp(16), dp(9));
         fabRestore.setVisibility(View.GONE);
         fabRestore.setOnClickListener(new View.OnClickListener() {
@@ -2198,7 +2467,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         fabFullscreen.setMinWidth(dp(104));
         fabFullscreen.setMinHeight(dp(52));
         fabFullscreen.setPadding(dp(14), dp(10), dp(14), dp(10));
-        fabFullscreen.setBackground(round(0xDD4C8BF5, 16));
+        fabFullscreen.setBackground(round(withAlpha(ACCENT, 0xDD), 16));
         fabFullscreen.setClickable(true);
         fabFullscreen.setFocusable(true);
         fabFullscreen.setVisibility(View.GONE);
@@ -2924,7 +3193,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private void buildPlaybackBar() {
         playbackBar = new LinearLayout(this);
         playbackBar.setOrientation(LinearLayout.VERTICAL);
-        playbackBar.setBackground(round(0xE61B1F27, 16));
+        playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 16));
         playbackBar.setPadding(dp(12), dp(10), dp(12), dp(10));
         playbackBar.setVisibility(View.GONE);
         playbackBar.setClickable(true);
@@ -2979,6 +3248,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackSeek = new SeekBar(this);
         playbackSeek.setMax(1000);
         playbackSeek.setProgress(0);
+        try {
+            playbackSeek.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            playbackSeek.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        } catch (Exception ignored) { }
         playbackSeek.setPadding(dp(10), 0, dp(10), 0);
         rowSeek.addView(playbackSeek, new LinearLayout.LayoutParams(0, dp(46), 1f));
         playbackBar.addView(rowSeek, new LinearLayout.LayoutParams(
@@ -3240,7 +3513,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         final double[] rates = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0};
         CharSequence[] items = new CharSequence[rates.length];
         for (int i = 0; i < rates.length; i++) items[i] = fmtRate(rates[i]);
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("播放速度")
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
@@ -3306,7 +3579,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void showEpisodeDialog(final int count, int current) {
-        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("选集（共 " + count + " 集）")
                 .setNegativeButton("取消", null)
                 .create();
@@ -3379,7 +3652,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 "切换竖屏 / 横屏",
                 "退出全屏"
         };
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("更多")
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
@@ -3428,7 +3701,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     String label = q == null ? ("清晰度 " + (i + 1)) : q.optString("label", "");
                     items[i] = (i == current ? "✓ " : "") + label;
                 }
-                new android.app.AlertDialog.Builder(MainActivity.this)
+                new android.app.AlertDialog.Builder(themeContext())
                         .setTitle("清晰度")
                         .setItems(items, new DialogInterface.OnClickListener() {
                             @Override public void onClick(DialogInterface d, int which) {
@@ -3468,7 +3741,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     items[i + 1] = (i == current ? "✓ " : "") + label
                             + (lang.isEmpty() ? "" : "（" + lang + "）");
                 }
-                new android.app.AlertDialog.Builder(MainActivity.this)
+                new android.app.AlertDialog.Builder(themeContext())
                         .setTitle(list.length() == 0 ? "字幕（当前无字幕轨）" : "字幕")
                         .setItems(items, new DialogInterface.OnClickListener() {
                             @Override public void onClick(DialogInterface d, int which) {
@@ -3489,7 +3762,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         }
         final CharSequence[] items = {"15 分钟后", "30 分钟后", "60 分钟后", "90 分钟后"};
         final int[] mins = {15, 30, 60, 90};
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("定时关闭")
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
@@ -3767,7 +4040,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         t.setMinWidth(dp(48));
         t.setMinHeight(dp(small ? 44 : 52));
         t.setPadding(dp(4), dp(small ? 8 : 10), dp(4), dp(small ? 8 : 10));
-        t.setBackground(round(small ? 0xFF20262F : SURFACE2, 10));
+        t.setBackground(round(SURFACE2, 10));
         t.setClickable(true);
         t.setFocusable(true);
         t.setOnClickListener(new View.OnClickListener() {
@@ -3876,7 +4149,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     "停止投屏", "把手机当前进度同步到电视",
                     "切换电视 / 重新搜索", "系统屏幕镜像（投整个手机画面）"
             };
-            new android.app.AlertDialog.Builder(this)
+            new android.app.AlertDialog.Builder(themeContext())
                     .setTitle("正在投屏到 " + d.name)
                     .setItems(items, new DialogInterface.OnClickListener() {
                         @Override public void onClick(DialogInterface g, int which) {
@@ -3907,7 +4180,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         body.setPadding(dp(22), dp(18), dp(22), dp(8));
         body.setLineSpacing(dp(4), 1f);
 
-        castDialog = new android.app.AlertDialog.Builder(this)
+        castDialog = new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("投屏到电视")
                 .setView(body)
                 .setPositiveButton("重新搜索", new DialogInterface.OnClickListener() {
@@ -3945,7 +4218,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             labels.add("（没发现设备）重新搜索");
         }
         CharSequence[] arr = labels.toArray(new CharSequence[0]);
-        castDialog = new android.app.AlertDialog.Builder(this)
+        castDialog = new android.app.AlertDialog.Builder(themeContext())
                 .setTitle(ds.isEmpty() ? "没发现投屏设备" : "选择投屏设备")
                 .setItems(arr, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface g, int which) {
@@ -4358,6 +4631,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
             if (web != null) web.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+            /* 上面的 VISIBLE 会清掉浅色模式所需的系统栏图标标志，补回来 */
+            applySystemBarColors();
         }
         if (playbackMode || customView != null) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -4587,7 +4862,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     TextView tv = sourceStatusViews.get(key);
                     if (tv != null) {
                         tv.setText(text);
-                        tv.setTextColor(ok ? 0xFF5BD68A : 0xFFFF7B7B);
+                        tv.setTextColor(ok ? COLOR_OK : DANGER);
                     }
                     if (sourceBatchRunning) {
                         sourceBatchDone++;
@@ -4710,13 +4985,33 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             });
         }
 
+        /**
+         * 网页主题偏好回写（theme-sync.js 在初次注入、系统明暗变化、
+         * 以及 <html class> 变化时上报）：原生底栏/设置等据此与网页同步。
+         * 只接受本站页面上报，外站页面无权改原生主题。
+         */
+        @JavascriptInterface
+        public void onTheme(final boolean darkClass, final String pref) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    String u = web != null ? web.getUrl() : null;
+                    if (u == null || currentUrl.isEmpty() || !u.startsWith(siteBase())) {
+                        return;
+                    }
+                    if (pref != null && !pref.isEmpty()) webThemePref = pref;
+                    boolean eff = effectiveNight();
+                    if (eff != nightMode) applyNightMode(eff);
+                }
+            });
+        }
+
         /** 自检脚本把搜索链路的诊断结果回传，只展示文本，不执行任何操作。 */
         @JavascriptInterface
         public void onDiagnosis(final String text) {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     appLog.i("diag", text);
-                    new android.app.AlertDialog.Builder(MainActivity.this)
+                    new android.app.AlertDialog.Builder(themeContext())
                             .setTitle("搜索链路自检")
                             .setMessage(text)
                             .setPositiveButton("关闭", null)
@@ -5345,7 +5640,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         boolean originChanged = (useLocal != localMode)
                 || (useLocal && port != localPort);
         if (originChanged) {
-            new android.app.AlertDialog.Builder(this)
+            new android.app.AlertDialog.Builder(themeContext())
                     .setTitle("服务地址将变更")
                     .setMessage("源配置、观看历史和续播进度按服务地址（来源）保存在本机。\n\n"
                             + "切到新地址后，旧地址的数据不会自动迁移，看起来可能像“配置丢了”。\n\n"
@@ -5544,6 +5839,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         importTemplate = readAsset("import-sources.js");
         exportTemplate = readAsset("export-sources.js");
         sourceManagerJs = readAsset("source-manager.js");
+        themeSyncJs = readAsset("theme-sync.js");
         navJs = readAsset("nav.js");
         historyJs = readAsset("history.js");
         try {
@@ -5733,7 +6029,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         String u = web.getUrl() == null ? "" : web.getUrl();
         if (u.contains("/watch") || u.contains("/live")) return;
         prefs.edit().putBoolean("source_prompted_v1", true).apply();
-        new android.app.AlertDialog.Builder(this)
+        new android.app.AlertDialog.Builder(themeContext())
                 .setTitle("还没有点播源")
                 .setMessage("LibreTV 不内置任何采集站，需要先配置源才能搜索影片。\n\n"
                         + "可以订阅一份公开源列表，也可以手动添加苹果 CMS 接口地址。")
@@ -5941,6 +6237,16 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                /* 主题同步尽早注入：赶在上游 React 启动前把「没设过主题」
+                   补写成跟随系统，避免先按上游默认深色渲染再翻一次。
+                   同源导航下即使执行时机稍晚也无害，onPageFinished 还有一次兜底。 */
+                if (url == null || currentUrl.isEmpty() || !url.startsWith(siteBase())) return;
+                if (!themeSyncJs.isEmpty()) view.evaluateJavascript(themeSyncJs, null);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 updateNavSelection(url);
@@ -5958,6 +6264,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 lastFinishedAt = now;
 
                 appLog.i("page", "页面加载完成 " + url);
+                // 网页主题跟随系统（onPageStarted 已先跑过；被去重/时序漏掉时这里补一次）
+                if (!themeSyncJs.isEmpty() && web != null) {
+                    web.evaluateJavascript(themeSyncJs, null);
+                }
                 // 未登录时 /api/search 直接 401，界面表现为「搜不到视频」；这里自动完成校验
                 if (!autoLoginTemplate.isEmpty() && web != null) {
                     web.evaluateJavascript(autoLoginTemplate.replace(

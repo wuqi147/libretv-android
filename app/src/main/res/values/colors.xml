@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 浅色调色板（默认）：与 values-night 一一对应，原生界面跟随系统明暗。 -->
+<resources>
+    <color name="ltv_bg">#F4F5F7</color>
+    <color name="ltv_surface">#FFFFFF</color>
+    <color name="ltv_surface2">#E3E7EE</color>
+    <color name="ltv_accent">#2563EB</color>
+    <color name="ltv_text">#14181F</color>
+    <color name="ltv_text_dim">#5A6472</color>
+    <color name="ltv_danger">#D92D20</color>
+    <color name="ltv_ok">#15803D</color>
+</resources>

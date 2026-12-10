@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 深色主题：系统深色（night）时生效，配色与浅色主题一一对应。 -->
+<resources>
+    <style name="Theme.LibreTV" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ltv_bg</item>
+        <item name="android:colorAccent">@color/ltv_accent</item>
+        <item name="android:textColorPrimary">@color/ltv_text</item>
+        <item name="android:textColorSecondary">@color/ltv_text_dim</item>
+        <item name="android:statusBarColor">@color/ltv_bg</item>
+        <item name="android:navigationBarColor">@color/ltv_surface</item>
+        <item name="android:alertDialogTheme">@style/Theme.LibreTV.AlertDialog</item>
+    </style>
+
+    <style name="Theme.LibreTV.AlertDialog" parent="android:Theme.Material.Dialog">
+        <item name="android:windowBackground">@color/ltv_surface</item>
+        <item name="android:textColorPrimary">@color/ltv_text</item>
+        <item name="android:textColorSecondary">@color/ltv_text_dim</item>
+        <item name="android:colorAccent">@color/ltv_accent</item>
+    </style>
+</resources>
