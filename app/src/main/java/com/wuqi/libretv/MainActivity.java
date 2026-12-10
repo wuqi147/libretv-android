@@ -851,9 +851,19 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         historyOverlay.addView(sv, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        root.addView(historyOverlay, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams histLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams.MATCH_PARENT);
+        // 历史页是底部导航的一个页面，不盖住底栏：底部留出底栏高度
+        histLp.bottomMargin = bottomBarHeightPx();
+        root.addView(historyOverlay, histLp);
+    }
+
+    private int bottomBarHeightPx() {
+        if (bottomBar != null && bottomBar.getLayoutParams() != null) {
+            return bottomBar.getLayoutParams().height;
+        }
+        return dp(62) + bottomInsetPx;
     }
 
     private void renderHistoryList(JSONObject o) {
@@ -2131,6 +2141,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 内容优先导航：首页 / 搜索 / 直播 / 历史 / 设置（后退、刷新、日志收进设置与系统返回）
         navHomeView = navButton(R.drawable.ic_home, "首页", new View.OnClickListener() {
             @Override public void onClick(View v) {
+                hideHistory();
                 if (!currentUrl.isEmpty()) load(siteBase());
             }
         });
@@ -2272,6 +2283,13 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     sourceOverlay.setPadding(dp(16), dp(14) + statusTopInsetPx,
                             dp(16), dp(12) + bottom);
                 }
+                if (historyOverlay != null && historyOverlay.getLayoutParams()
+                        instanceof FrameLayout.LayoutParams) {
+                    FrameLayout.LayoutParams hlp =
+                            (FrameLayout.LayoutParams) historyOverlay.getLayoutParams();
+                    hlp.bottomMargin = bottomBarHeightPx();
+                    historyOverlay.setLayoutParams(hlp);
+                }
                 return insets;
             }
         });
@@ -2362,6 +2380,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     /** 底栏「直播」：直接打开上游 /live 页。 */
     private void openLive() {
         if (currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
+        hideHistory();
         load(siteBase() + "/live");
     }
 
@@ -2374,6 +2393,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         updateMainTopPadding();
         historyOverlay.setVisibility(View.VISIBLE);
         historyOverlay.bringToFront();
+        updateNavSelection(null);
         historySummary.setText("正在读取观看历史…");
         historyListBox.removeAllViews();
         web.evaluateJavascript("window.LtvHistory?LtvHistory.list():''", null);
@@ -2385,6 +2405,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
     private void hideHistory() {
         if (historyOverlay != null) historyOverlay.setVisibility(View.GONE);
+        updateNavSelection(null);
     }
 
     private boolean historyVisible() {
@@ -5395,6 +5416,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     // ---------------------------------------------------------------- 面板显隐
 
     private void showSheet() {
+        hideHistory();
         settingsEdit.setText(prefs.getString(KEY_URL, DEFAULT_EXTERNAL_URL));
         portEdit.setText(String.valueOf(localPort));
         passwordEdit.setText(localPassword);
