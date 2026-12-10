@@ -238,6 +238,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private TextView fabRestore;
     private EditText settingsEdit;
     private CheckBox desktopBox;
+    private CheckBox fitBox;
+    /** showSheet 同步 fitBox 勾选时置位，屏蔽其变更监听（避免误触发切换+toast） */
+    private boolean syncingFitBox = false;
     private CheckBox mobileCssBox;
     private CheckBox landscapeBox;
     private CheckBox playbackBarBox;
@@ -864,7 +867,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         if (sheetHost != null) sheetHost.setBackground(round(SURFACE, 18));
         if (fabRestore != null) fabRestore.setBackground(round(withAlpha(SURFACE2, 0xCC), 18));
         if (fabFullscreen != null) fabFullscreen.setBackground(round(withAlpha(ACCENT, 0xDD), 16));
-        if (playbackBar != null) playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 16));
+        if (playbackBar != null) playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 14));
         if (web != null) web.setBackgroundColor(BG);
         try {
             if (progress != null) progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
@@ -2562,9 +2565,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                         && playbackBar.getLayoutParams() instanceof FrameLayout.LayoutParams) {
                     FrameLayout.LayoutParams lp =
                             (FrameLayout.LayoutParams) playbackBar.getLayoutParams();
-                    lp.bottomMargin = dp(28) + bottom;
-                    lp.leftMargin = dp(16) + left;
-                    lp.rightMargin = dp(16) + right;
+                    lp.bottomMargin = dp(16) + bottom;
+                    lp.leftMargin = dp(12) + left;
+                    lp.rightMargin = dp(12) + right;
                     playbackBar.setLayoutParams(lp);
                 }
                 if (sheetHost != null) {
@@ -3205,7 +3208,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     /**
-     * 全屏播放控制面板（三行，触摸目标 ≥48dp）：
+     * 全屏播放控制面板（三行；适中缩小后触摸目标 ≥38dp，横屏矮屏上少挡画面）：
      *  1) 原生 SeekBar：比网页那条几像素高的进度条好拖得多；
      *  2) 播放行：上一集 / -10s / 播放暂停 / +10s / 下一集；
      *  3) 工具行：选集 / 倍速 / 画面 / 投屏 / 更多。
@@ -3215,8 +3218,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private void buildPlaybackBar() {
         playbackBar = new LinearLayout(this);
         playbackBar.setOrientation(LinearLayout.VERTICAL);
-        playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 16));
-        playbackBar.setPadding(dp(12), dp(10), dp(12), dp(10));
+        playbackBar.setBackground(round(withAlpha(SURFACE, 0xE6), 14));
+        playbackBar.setPadding(dp(10), dp(8), dp(10), dp(8));
         playbackBar.setVisibility(View.GONE);
         playbackBar.setClickable(true);
         /* 手指落在面板任意位置都推迟自动收起，避免「刚想按就没了」 */
@@ -3236,8 +3239,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackExpandBtn.setTextColor(TEXT_DIM);
         playbackExpandBtn.setTextSize(11);
         playbackExpandBtn.setGravity(Gravity.CENTER);
-        playbackExpandBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
-        playbackExpandBtn.setMinHeight(dp(26));
+        playbackExpandBtn.setPadding(dp(10), dp(1), dp(10), dp(1));
+        playbackExpandBtn.setMinHeight(dp(24));
         playbackExpandBtn.setClickable(true);
         playbackExpandBtn.setFocusable(true);
         playbackExpandBtn.setContentDescription("展开播放工具");
@@ -3275,7 +3278,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             playbackSeek.setThumbTintList(ColorStateList.valueOf(ACCENT));
         } catch (Exception ignored) { }
         playbackSeek.setPadding(dp(10), 0, dp(10), 0);
-        rowSeek.addView(playbackSeek, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        rowSeek.addView(playbackSeek, new LinearLayout.LayoutParams(0, dp(40), 1f));
         playbackBar.addView(rowSeek, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -3345,7 +3348,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(4);
+        rowLp.topMargin = dp(3);
         playbackBar.addView(rowTransport, rowLp);
 
         // ---- 工具行：选集 / 倍速 / 画面 / 投屏 / 更多 ----
@@ -3373,6 +3376,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackFitBtn = (TextView) playbackButton(shortFitLabel(), new View.OnClickListener() {
             @Override public void onClick(View v) { cycleFit(); }
         }, false, true);
+        playbackFitBtn.setContentDescription("画面比例：" + fitLabel);
+        playbackFitBtn.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) { showFitMenu(); return true; }
+        });
         rowTools.addView(playbackFitBtn, toolLp);
 
         rowTools.addView(playbackButton("投屏", new View.OnClickListener() {
@@ -3385,7 +3392,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
         LinearLayout.LayoutParams toolsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        toolsLp.topMargin = dp(6);
+        toolsLp.topMargin = dp(4);
         playbackBar.addView(rowTools, toolsLp);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -3393,7 +3400,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         // 播放态系统栏已隐藏，底部只留少量安全边距，画面能多露一截
-        lp.setMargins(dp(16), 0, dp(16), dp(28));
+        lp.setMargins(dp(12), 0, dp(12), dp(16));
         root.addView(playbackBar, lp);
     }
 
@@ -3442,19 +3449,46 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         String cur = fitMode();
         int i = 0;
         for (int k = 0; k < arr.length; k++) if (arr[k].equals(cur)) i = k;
-        final String next = arr[(i + 1) % arr.length];
-        prefs.edit().putString(KEY_FIT_MODE, next).apply();
-        callJs("window.__ltv && window.__ltv.setFit('" + next + "')");
-        fitLabel = "cover".equals(next) ? "铺满（裁上下）"
-                : "contain".equals(next) ? "完整（有黑边）" : "拉伸（会变形）";
-        if (playbackFitBtn != null) playbackFitBtn.setText(shortFitLabel());
+        applyFit(arr[(i + 1) % arr.length]);
+    }
+
+    /** 画面比例统一出口：点按钮循环、长按菜单、设置页开关都走这里。 */
+    private void applyFit(String mode) {
+        String m = ("cover".equals(mode) || "fill".equals(mode)) ? mode : "contain";
+        prefs.edit().putString(KEY_FIT_MODE, m).apply();
+        callJs("window.__ltv && window.__ltv.setFit('" + m + "')");
+        fitLabel = "cover".equals(m) ? "铺满（裁上下）"
+                : "contain".equals(m) ? "完整（有黑边）" : "拉伸（会变形）";
+        if (playbackFitBtn != null) {
+            playbackFitBtn.setText(shortFitLabel());
+            playbackFitBtn.setContentDescription("画面比例：" + fitLabel);
+        }
         toast("画面：" + fitLabel + "（竖屏始终完整）");
         appLog.i("player", "画面模式切换为 " + fitLabel);
     }
 
+    /** 长按画面按钮：三项菜单直选（点按仍是循环），与倍速长按同一套路。 */
+    private void showFitMenu() {
+        final String[] modes = {"contain", "cover", "fill"};
+        String cur = fitMode();
+        CharSequence[] items = {
+                ("contain".equals(cur) ? "✓ " : "") + "完整（有黑边，不裁切）",
+                ("cover".equals(cur) ? "✓ " : "") + "铺满（裁掉上下）",
+                ("fill".equals(cur) ? "✓ " : "") + "拉伸（会变形）"
+        };
+        new android.app.AlertDialog.Builder(themeContext())
+                .setTitle("画面比例（横屏生效）")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        applyFit(modes[which]);
+                    }
+                })
+                .show();
+    }
+
     private String shortFitLabel() {
         String m = fitMode();
-        return "cover".equals(m) ? "铺满" : "fill".equals(m) ? "拉伸" : "完整";
+        return "cover".equals(m) ? "画面·铺满" : "fill".equals(m) ? "画面·拉伸" : "画面·完整";
     }
 
     private String fmtRate(double r) {
@@ -4048,7 +4082,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         t.setText(label);
         t.setContentDescription(label);
         t.setTextColor(TEXT);
-        t.setTextSize(small ? 11 : 14);
+        t.setTextSize(small ? 11 : 13);
         t.setGravity(Gravity.CENTER);
         if (small) {
             // 工具行文案可能较长（倍速 1.25x / 选集 12/25），允许折成两行不被裁掉
@@ -4060,8 +4094,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         }
         // 5 颗一行：48dp × 5 + 2dp 间距 × 10 = 260dp，320dp 窄屏也放得下
         t.setMinWidth(dp(48));
-        t.setMinHeight(dp(small ? 44 : 52));
-        t.setPadding(dp(4), dp(small ? 8 : 10), dp(4), dp(small ? 8 : 10));
+        t.setMinHeight(dp(small ? 38 : 44));
+        t.setPadding(dp(4), dp(small ? 6 : 8), dp(4), dp(small ? 6 : 8));
         t.setBackground(round(SURFACE2, 10));
         t.setClickable(true);
         t.setFocusable(true);
@@ -5570,7 +5604,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        CheckBox fitBox = new CheckBox(this);
+        fitBox = new CheckBox(this);
         /* 默认不勾：完整显示画面。勾上才会在横屏用 cover 铺满，代价是画面上下被裁掉
            （16:9 的视频在 20:9 的屏幕上必然如此）。 */
         fitBox.setText("横屏铺满屏幕（会裁掉上下，竖屏始终完整）");
@@ -5580,11 +5614,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         fitBox.setChecked(!"contain".equals(fitMode()));
         fitBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
-                String m = checked ? "cover" : "contain";
-                prefs.edit().putString(KEY_FIT_MODE, m).apply();
-                callJs("window.__ltv && window.__ltv.setFit('" + m + "')");
-                toast(checked ? "横屏：铺满（上下会被裁掉）" : "画面：完整显示（有黑边，不裁切）");
-                appLog.i("player", "画面铺满开关：" + (checked ? "开" : "关"));
+                if (syncingFitBox) return;
+                applyFit(checked ? "cover" : "contain");
             }
         });
         sheet.addView(fitBox, new LinearLayout.LayoutParams(
@@ -5739,6 +5770,11 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         passwordEdit.setText(localPassword);
         localModeBox.setChecked(localMode);
         lanModeBox.setChecked(lanMode);
+        if (fitBox != null) {
+            syncingFitBox = true;
+            fitBox.setChecked(!"contain".equals(fitMode()));
+            syncingFitBox = false;
+        }
         updateStatLine();
         updateServerStat();
         refreshSourceCount();
