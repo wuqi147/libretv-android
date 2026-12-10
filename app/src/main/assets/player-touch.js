@@ -271,6 +271,116 @@
     if (fn) { try { fn(now); } catch (e) { } }
   }
 
+  function getArt() {
+    try {
+      var el = document.querySelector('.artplayer');
+      if (el && el.art) return el.art;
+      if (window.Artplayer && window.Artplayer.instances && window.Artplayer.instances.length) {
+        return window.Artplayer.instances[window.Artplayer.instances.length - 1];
+      }
+    } catch (e) { }
+    return null;
+  }
+
+  function stripTags(s) {
+    return String(s || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+  }
+
+  function qualityOptions() {
+    var art = getArt();
+    var raw = [];
+    try {
+      if (art && art.option && Array.isArray(art.option.quality)) raw = art.option.quality;
+      else if (art && Array.isArray(art.quality)) raw = art.quality;
+    } catch (e) { }
+    var defaultIdx = -1;
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var q = raw[i] || {};
+      if (!q.url) continue;
+      if (q.default === true && defaultIdx < 0) defaultIdx = out.length;
+      out.push({
+        label: stripTags(q.html || q.name || q.label || ('清晰度 ' + (out.length + 1))),
+        url: String(q.url),
+        isDefault: q.default === true
+      });
+    }
+    if (defaultIdx < 0 && out.length) defaultIdx = 0;
+    return { list: out, current: defaultIdx };
+  }
+
+  function subtitleTracks() {
+    var v = vid(), tracks = [];
+    if (!v || !v.textTracks) return tracks;
+    for (var i = 0; i < v.textTracks.length; i++) {
+      var t = v.textTracks[i];
+      if (t.kind === 'subtitles' || t.kind === 'captions') tracks.push(t);
+    }
+    return tracks;
+  }
+
+  function subtitleOptions() {
+    var tracks = subtitleTracks(), out = [], selected = -1, art = getArt();
+    for (var i = 0; i < tracks.length; i++) {
+      var t = tracks[i];
+      var label = (t.label || '').trim() || (t.language || '').trim() || ('字幕 ' + (i + 1));
+      var shown = t.mode === 'showing';
+      if (shown && selected < 0) selected = i;
+      out.push({ label: label, language: String(t.language || ''), mode: String(t.mode || '') });
+    }
+    if (!out.length && art && art.subtitle && art.subtitle.url) {
+      var opt = art.subtitle.option || {};
+      var on = false;
+      try { on = !!art.subtitle.show; } catch (e) { }
+      out.push({
+        label: String(opt.name || '字幕'),
+        language: String(opt.language || ''),
+        mode: on ? 'showing' : 'hidden',
+        external: true
+      });
+      if (on) selected = 0;
+    }
+    return { list: out, current: selected };
+  }
+
+  function switchQuality(idx) {
+    var qo = qualityOptions();
+    var i = Number(idx);
+    if (!isFinite(i) || i < 0 || i >= qo.list.length) return 'fail';
+    var art = getArt();
+    if (!art || typeof art.switchQuality !== 'function') return 'fail';
+    try {
+      var p = art.switchQuality(qo.list[i].url);
+      if (p && p.catch) p.catch(function () { });
+      return 'ok';
+    } catch (e) { return 'fail'; }
+  }
+
+  function setSubtitleTrack(idx) {
+    var i = Number(idx), art = getArt(), tracks = subtitleTracks();
+    try {
+      if (i < 0) {
+        tracks.forEach(function (t) { try { t.mode = 'disabled'; } catch (e) { } });
+        if (art && art.subtitle) art.subtitle.show = false;
+        return 'ok';
+      }
+      if (!tracks.length) {
+        if (art && art.subtitle && art.subtitle.url) {
+          art.subtitle.show = true;
+          return 'ok';
+        }
+        return 'fail';
+      }
+      if (!isFinite(i) || i < 0 || i >= tracks.length) return 'fail';
+      tracks.forEach(function (t, ti) {
+        try { t.mode = (ti === i ? 'showing' : 'hidden'); } catch (e) { }
+      });
+      /* 用浏览器原生文字幕渲染，同时关掉 ArtPlayer 叠加字幕，避免双重字幕 */
+      if (art && art.subtitle) art.subtitle.show = false;
+      return 'ok';
+    } catch (e) { return 'fail'; }
+  }
+
   function hasClass(node, cls) {
     if (!node || !node.className || typeof node.className !== 'string') return false;
     return (' ' + node.className + ' ').indexOf(' ' + cls + ' ') >= 0;
@@ -1369,6 +1479,27 @@
         current: i.current,
         count: i.count
       });
+    },
+    /** 清晰度 / 字幕选项（原生对话框用）；没有时 list 为空。 */
+    playerOptions: function () {
+      return JSON.stringify({
+        qualities: qualityOptions(),
+        subtitles: subtitleOptions()
+      });
+    },
+    switchQuality: function (idx) { return switchQuality(idx); },
+    setSubtitle: function (idx) { return setSubtitleTrack(idx); },
+    /** 播放失败/长时间缓冲时就地重载当前流（优先 ArtPlayer 的 URL setter）。 */
+    reloadVideo: function () {
+      var art = getArt();
+      try {
+        if (art && art.url) {
+          var u = art.url;
+          art.url = u;
+          return 'ok';
+        }
+      } catch (e) { }
+      try { location.reload(); return 'reload'; } catch (e2) { return 'fail'; }
     },
     /** 供原生查询当前状态 */
     info: function () {

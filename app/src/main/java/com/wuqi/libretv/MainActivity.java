@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Rational;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -49,6 +50,9 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.app.DownloadManager;
+import android.os.Environment;
+import android.webkit.URLUtil;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -67,8 +71,10 @@ import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * LibreTV 安卓客户端：按移动端交互重做的 WebView 壳。
@@ -164,6 +170,22 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     + "].join('');"
                     + "document.head.appendChild(s);}catch(e){}})()";
 
+    /* ---------------- 原生源管理 ---------------- */
+    private LinearLayout sourceOverlay;
+    private LinearLayout sourceListBox;
+    private TextView sourceSummary;
+    private TextView sourceBatchBtn;
+    private final Map<String, TextView> sourceStatusViews = new HashMap<String, TextView>();
+    private final List<JSONObject> currentSources = new ArrayList<JSONObject>();
+    private int sourceBatchTotal = 0;
+    private int sourceBatchDone = 0;
+    private int sourceBatchOk = 0;
+    private boolean sourceBatchRunning = false;
+    private boolean sourcesDirty = false;
+    private boolean renderingSources = false;
+    private String sourceManagerJs = "";
+    private String navJs = "";
+
     private SharedPreferences prefs;
     private FrameLayout root;
     private LinearLayout mainBox;
@@ -196,6 +218,18 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private boolean webUiVisible = false;
     /** 网页底部「跳过片头/片尾」浮层是否可见：只在此时给网页让出底部触摸区 */
     private boolean bottomWebUi = false;
+    /** 播放触控锁：锁定后手势层吞掉所有触摸，只留锁图标可点 */
+    private boolean touchLocked = false;
+    private TextView lockBtn;
+    /** 面板工具行：暂停时默认收起为紧凑条，手动展开后本次可见期间保持 */
+    private LinearLayout playbackToolsRow;
+    private TextView playbackExpandBtn;
+    private Boolean panelExpandOverride;
+    /** 定时关闭：到期暂停播放 */
+    private Runnable sleepTimerTask;
+    private long sleepUntilMs = 0;
+    /** 画中画期间 onPause 不暂停 WebView，避免小窗画面停住 */
+    private boolean inPip = false;
     private double currentRate = 1.0;
     private int episodeCurrent = 0;
     private int episodeCount = 0;
@@ -650,6 +684,453 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 }).show();
     }
 
+    // ---------------------------------------------------------------- 原生源管理
+
+    private void buildSourceManager() {
+        sourceOverlay = new LinearLayout(this);
+        sourceOverlay.setOrientation(LinearLayout.VERTICAL);
+        sourceOverlay.setBackgroundColor(BG);
+        sourceOverlay.setPadding(dp(16), dp(14), dp(16), dp(12));
+        sourceOverlay.setVisibility(View.GONE);
+        sourceOverlay.setClickable(true);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("源管理");
+        title.setTextSize(20);
+        title.setTextColor(TEXT);
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(miniButton("关闭", new View.OnClickListener() {
+            @Override public void onClick(View v) { hideSourceManager(); }
+        }));
+        sourceOverlay.addView(header);
+
+        sourceSummary = new TextView(this);
+        sourceSummary.setText("正在读取源配置…");
+        sourceSummary.setTextSize(12);
+        sourceSummary.setTextColor(TEXT_DIM);
+        sourceSummary.setPadding(0, dp(6), 0, dp(8));
+        sourceOverlay.addView(sourceSummary);
+
+        ScrollView sv = new ScrollView(this);
+        sourceListBox = new LinearLayout(this);
+        sourceListBox.setOrientation(LinearLayout.VERTICAL);
+        sourceListBox.setPadding(0, 0, 0, dp(8));
+        sv.addView(sourceListBox, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        sourceOverlay.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        al.setMargins(dp(3), 0, dp(3), 0);
+        actions.addView(miniButton("添加源", new View.OnClickListener() {
+            @Override public void onClick(View v) { showSourceDialog(null); }
+        }), al);
+        sourceBatchBtn = miniButton("全部测活", new View.OnClickListener() {
+            @Override public void onClick(View v) { sourceBatchTest(); }
+        });
+        actions.addView(sourceBatchBtn, al);
+        actions.addView(miniButton("订阅导入", new View.OnClickListener() {
+            @Override public void onClick(View v) { showImportUrlDialog(false); }
+        }), al);
+        sourceOverlay.addView(actions);
+
+        LinearLayout actions2 = new LinearLayout(this);
+        actions2.setOrientation(LinearLayout.HORIZONTAL);
+        actions2.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams al2 = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        al2.setMargins(dp(3), dp(6), dp(3), 0);
+        actions2.addView(miniButton("导入文件 / 剪贴板", new View.OnClickListener() {
+            @Override public void onClick(View v) { showImportPicker(false); }
+        }), al2);
+        actions2.addView(miniButton("导出配置", new View.OnClickListener() {
+            @Override public void onClick(View v) { exportSources(); }
+        }), al2);
+        actions2.addView(miniButton("测活说明", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("关于测活")
+                        .setMessage("测活会用关键词 test 向每个源发一次真实搜索请求。\n\n"
+                                + "绿色 ✓ 表示可用，红色 ✗ 表示超时或失败。\n"
+                                + "连续失败的源会被 LibreTV 自动暂停参与搜索，"
+                                + "可在设置里「一键恢复所有源」。")
+                        .setPositiveButton("知道了", null)
+                        .show();
+            }
+        }), al2);
+        sourceOverlay.addView(actions2);
+
+        root.addView(sourceOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    private TextView miniButton(String text, View.OnClickListener listener) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(TEXT);
+        t.setTextSize(13);
+        t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
+        t.setPadding(dp(8), dp(10), dp(8), dp(10));
+        t.setBackground(round(SURFACE2, 10));
+        t.setClickable(true);
+        t.setFocusable(true);
+        t.setOnClickListener(listener);
+        return t;
+    }
+
+    private void showSourceManager() {
+        if (web == null) { toast("网页尚未就绪"); return; }
+        hideSheet();
+        if (playbackMode) hideAdvancedPanel();
+        sourceOverlay.setVisibility(View.VISIBLE);
+        sourceOverlay.bringToFront();
+        refreshSourceList();
+    }
+
+    private void hideSourceManager() {
+        if (sourceOverlay == null) return;
+        sourceOverlay.setVisibility(View.GONE);
+        if (sourcesDirty) {
+            sourcesDirty = false;
+            if (web != null && !playbackMode) web.reload();
+            else toast("源配置已更新");
+        }
+        refreshSourceCount();
+    }
+
+    private void refreshSourceList() {
+        if (web == null || sourceSummary == null) return;
+        sourceSummary.setText("正在读取源配置…");
+        web.evaluateJavascript("window.LtvSources?LtvSources.list():''", new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                String raw = jsString(value);
+                if (raw == null || raw.isEmpty()) {
+                    sourceSummary.setText("网页尚未就绪，请稍后再试");
+                    return;
+                }
+                try {
+                    renderSourceList(new JSONObject(raw));
+                } catch (JSONException e) {
+                    sourceSummary.setText("读取源配置失败");
+                }
+            }
+        });
+    }
+
+    private void renderSourceList(JSONObject o) {
+        if (sourceListBox == null) return;
+        renderingSources = true;
+        sourceListBox.removeAllViews();
+        sourceStatusViews.clear();
+        currentSources.clear();
+
+        JSONArray arr = o.optJSONArray("sources");
+        int total = o.optInt("total", arr == null ? 0 : arr.length());
+        int enabled = o.optInt("enabled", 0);
+        sourceSummary.setText("共 " + total + " 个点播源 · 已启用 " + enabled + " 个");
+        if (sourceBatchRunning) {
+            sourceSummary.setText("测活中 " + sourceBatchDone + "/" + sourceBatchTotal
+                    + " · 可用 " + sourceBatchOk);
+        }
+
+        if (arr == null || arr.length() == 0) {
+            TextView hint = new TextView(this);
+            hint.setText("还没有点播源。\n\n点下方「添加源」手动填写苹果 CMS 接口，"
+                    + "或「订阅导入」粘贴一份 LibreTV 源列表地址。");
+            hint.setTextColor(TEXT_DIM);
+            hint.setTextSize(13);
+            hint.setLineSpacing(dp(3), 1f);
+            hint.setPadding(dp(8), dp(24), dp(8), dp(8));
+            sourceListBox.addView(hint);
+            renderingSources = false;
+            return;
+        }
+
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject s = arr.optJSONObject(i);
+            if (s == null) continue;
+            currentSources.add(s);
+            final String key = s.optString("key", "");
+            final String name = s.optString("name", "未命名源");
+            final String url = s.optString("url", "");
+            final boolean adult = s.optBoolean("isAdult", false);
+            final boolean isEnabled = s.optBoolean("enabled", false);
+
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(round(SURFACE, 12));
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            TextView nameV = new TextView(this);
+            nameV.setText(name + (adult ? " · 成人" : ""));
+            nameV.setTextColor(TEXT);
+            nameV.setTextSize(15);
+            nameV.setSingleLine(true);
+            top.addView(nameV, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            CheckBox cb = new CheckBox(this);
+            cb.setText("启用");
+            cb.setTextColor(TEXT_DIM);
+            cb.setTextSize(12);
+            cb.setChecked(isEnabled);
+            cb.setButtonTintList(ColorStateList.valueOf(ACCENT));
+            cb.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
+                    if (renderingSources) return;
+                    toggleSource(key, checked);
+                }
+            });
+            top.addView(cb);
+            card.addView(top);
+
+            TextView urlV = new TextView(this);
+            urlV.setText(url);
+            urlV.setTextColor(TEXT_DIM);
+            urlV.setTextSize(11);
+            urlV.setSingleLine(true);
+            urlV.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            card.addView(urlV);
+
+            LinearLayout bottom = new LinearLayout(this);
+            bottom.setOrientation(LinearLayout.HORIZONTAL);
+            bottom.setGravity(Gravity.CENTER_VERTICAL);
+            TextView status = new TextView(this);
+            status.setText("未测活");
+            status.setTextColor(TEXT_DIM);
+            status.setTextSize(11);
+            sourceStatusViews.put(key, status);
+            bottom.addView(status, new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView statusRef = status;
+            bottom.addView(miniButton("测活", new View.OnClickListener() {
+                @Override public void onClick(View v) { testSource(key, url, statusRef); }
+            }));
+            bottom.addView(miniButton("编辑", new View.OnClickListener() {
+                @Override public void onClick(View v) { showSourceDialog(s); }
+            }));
+            bottom.addView(miniButton("删除", new View.OnClickListener() {
+                @Override public void onClick(View v) { confirmRemoveSource(key, name); }
+            }));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            blp.topMargin = dp(6);
+            card.addView(bottom, blp);
+
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            clp.bottomMargin = dp(8);
+            sourceListBox.addView(card, clp);
+        }
+        renderingSources = false;
+    }
+
+    private void toggleSource(final String key, final boolean on) {
+        if (web == null) return;
+        web.evaluateJavascript("window.LtvSources?LtvSources.toggle("
+                + JSONObject.quote(key) + "," + on + "):''", new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                sourcesDirty = true;
+                String raw = jsString(value);
+                if (raw != null && !raw.isEmpty()) {
+                    try { renderSourceList(new JSONObject(raw)); } catch (JSONException ignored) { }
+                }
+            }
+        });
+    }
+
+    private void confirmRemoveSource(final String key, String name) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("删除源")
+                .setMessage("确定删除「" + name + "」吗？\n删除后不再参与搜索，可重新添加。")
+                .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        web.evaluateJavascript("window.LtvSources?LtvSources.remove("
+                                + JSONObject.quote(key) + "):''", new ValueCallback<String>() {
+                            @Override public void onReceiveValue(String value) {
+                                sourcesDirty = true;
+                                String raw = jsString(value);
+                                if (raw != null && !raw.isEmpty()) {
+                                    try { renderSourceList(new JSONObject(raw)); }
+                                    catch (JSONException ignored) { }
+                                }
+                                refreshSourceCount();
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private EditText dialogEdit(String hint, String initial, boolean uri) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(initial == null ? "" : initial);
+        e.setSingleLine(true);
+        e.setInputType(uri
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI)
+                : InputType.TYPE_CLASS_TEXT);
+        e.setTextSize(15);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(TEXT_DIM);
+        e.setBackground(round(SURFACE2, 10));
+        e.setPadding(dp(14), dp(10), dp(14), dp(10));
+        return e;
+    }
+
+    /** 添加 / 编辑点播源。existing 为 null 时是添加。 */
+    private void showSourceDialog(final JSONObject existing) {
+        if (web == null) { toast("网页尚未就绪"); return; }
+        final boolean edit = existing != null;
+        final String key = edit ? existing.optString("key", "") : "";
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(6), dp(20), dp(4));
+
+        final EditText name = dialogEdit("名称（可选，默认用域名）",
+                edit ? existing.optString("name", "") : "", false);
+        final EditText url = dialogEdit("API 地址，如 https://example.com/api.php/provide/vod",
+                edit ? existing.optString("url", "") : "", true);
+        final EditText detail = dialogEdit("详情页地址（可选）",
+                edit ? existing.optString("detail", "") : "", true);
+        final CheckBox adult = new CheckBox(this);
+        adult.setText("成人内容（受成人过滤开关控制）");
+        adult.setTextColor(TEXT_DIM);
+        adult.setTextSize(12);
+        adult.setButtonTintList(ColorStateList.valueOf(ACCENT));
+        adult.setChecked(edit && existing.optBoolean("isAdult", false));
+        box.addView(name);
+        box.addView(url);
+        box.addView(detail);
+        box.addView(adult);
+
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle(edit ? "编辑点播源" : "添加点播源")
+                .setView(box)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override public void onShow(DialogInterface d) {
+                dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+                        .setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        String n = name.getText().toString().trim();
+                        String u = url.getText().toString().trim();
+                        String de = detail.getText().toString().trim();
+                        boolean ad = adult.isChecked();
+                        if (!u.matches("(?i)^https?://.+")) {
+                            toast("API 地址需以 http:// 或 https:// 开头");
+                            return;
+                        }
+                        String js = edit
+                                ? "window.LtvSources?LtvSources.update("
+                                        + JSONObject.quote(key) + ","
+                                        + JSONObject.quote(n) + "," + JSONObject.quote(u) + ","
+                                        + JSONObject.quote(de) + "," + ad + "):''"
+                                : "window.LtvSources?LtvSources.add("
+                                        + JSONObject.quote(n) + "," + JSONObject.quote(u) + ","
+                                        + JSONObject.quote(de) + "," + ad + "):''";
+                        web.evaluateJavascript(js, new ValueCallback<String>() {
+                            @Override public void onReceiveValue(String value) {
+                                String raw = jsString(value);
+                                if (raw == null || raw.isEmpty()) { toast("保存失败：网页未响应"); return; }
+                                try {
+                                    JSONObject o = new JSONObject(raw);
+                                    if (o.has("error")) { toast(o.optString("error")); return; }
+                                    renderSourceList(o);
+                                    sourcesDirty = true;
+                                    dialog.dismiss();
+                                    toast(edit ? "源已更新" : "源已添加");
+                                    refreshSourceCount();
+                                } catch (JSONException e) {
+                                    toast("保存失败：返回格式错误");
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        dialog.show();
+    }
+
+    private void testSource(final String key, final String url, final TextView status) {
+        if (web == null) return;
+        if (status != null) {
+            status.setText("测活中…");
+            status.setTextColor(TEXT_DIM);
+        }
+        web.evaluateJavascript("window.LtvSources?LtvSources.test(" + JSONObject.quote(url)
+                + ").then(function(j){LtvBridge.onSourceTest(" + JSONObject.quote(key)
+                + ",j);}):''", null);
+    }
+
+    private void sourceBatchTest() {
+        if (sourceBatchRunning) return;
+        if (currentSources.isEmpty()) { toast("还没有可测活的源"); return; }
+        sourceBatchRunning = true;
+        sourceBatchTotal = currentSources.size();
+        sourceBatchDone = 0;
+        sourceBatchOk = 0;
+        updateSourceBatchUi();
+        for (int i = 0; i < currentSources.size(); i++) {
+            final JSONObject s = currentSources.get(i);
+            final String key = s.optString("key", "");
+            final String url = s.optString("url", "");
+            controlHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    testSource(key, url, sourceStatusViews.get(key));
+                }
+            }, i * 150L);
+        }
+        // 兜底：60 秒还没全部回来就解除「测活中」，避免按钮一直不可用
+        controlHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (sourceBatchRunning) {
+                    sourceBatchRunning = false;
+                    updateSourceBatchUi();
+                    toast("测活超时，请检查网络后重试");
+                }
+            }
+        }, 60000);
+    }
+
+    private void updateSourceBatchUi() {
+        if (sourceBatchBtn != null) {
+            sourceBatchBtn.setText(sourceBatchRunning ? "测活中…" : "全部测活");
+            sourceBatchBtn.setEnabled(!sourceBatchRunning);
+            sourceBatchBtn.setAlpha(sourceBatchRunning ? 0.6f : 1f);
+        }
+        if (sourceSummary != null) {
+            if (sourceBatchRunning) {
+                sourceSummary.setText("测活中 " + sourceBatchDone + "/" + sourceBatchTotal
+                        + " · 可用 " + sourceBatchOk);
+            } else {
+                sourceSummary.setText("共 " + currentSources.size() + " 个点播源");
+            }
+        }
+    }
+
     /** evaluateJavascript 返回的是 JSON 字符串字面量，解成 Java 字符串。 */
     private String jsString(String value) {
         if (value == null || "null".equals(value)) return null;
@@ -774,18 +1255,23 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void fetchImportUrl(final String url, final boolean replace) {
-        toast("正在拉取订阅…");
         appLog.i("import", "拉取订阅 " + url);
+        final android.app.ProgressDialog pd = new android.app.ProgressDialog(this);
+        pd.setMessage("正在拉取订阅…\n网络较慢时可能需要十几秒");
+        pd.setCancelable(true);
+        pd.show();
         new Thread(new Runnable() {
             @Override public void run() {
                 String body = null;
                 String err = null;
                 HttpURLConnection c = null;
                 try {
-                    c = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
-                    c.setConnectTimeout(8000);
-                    c.setReadTimeout(15000);
+                    // 不指定 Proxy.NO_PROXY：跟随系统代理（手机上的 Clash / VPN 才能生效）
+                    c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setConnectTimeout(12000);
+                    c.setReadTimeout(30000);
                     c.setRequestProperty("User-Agent", "LibreTVAndroid/1.0");
+                    c.setRequestProperty("Accept", "application/json,text/plain,*/*");
                     c.setInstanceFollowRedirects(true);
                     if (c.getResponseCode() != 200) {
                         throw new IOException("HTTP " + c.getResponseCode());
@@ -800,9 +1286,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 final String error = err;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
+                        if (pd.isShowing()) pd.dismiss();
                         if (text == null || text.trim().isEmpty()) {
                             appLog.e("import", "订阅拉取失败：" + error);
-                            toast("拉取失败：" + error);
+                            showSubscriptionError(url, replace, error);
                         } else {
                             applyImportedSources(text, replace);
                         }
@@ -810,6 +1297,30 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 });
             }
         }, "ltv-import-url").start();
+    }
+
+    /** 订阅拉取失败：给出具体原因与重试，而不是只弹一条 Toast。 */
+    private void showSubscriptionError(final String url, final boolean replace, String error) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("订阅拉取失败")
+                .setMessage((error == null || error.isEmpty() ? "网络连接失败" : error)
+                        + "\n\n常见原因：\n"
+                        + "· 手机网络无法访问该地址（如 raw.githubusercontent.com 被屏蔽）\n"
+                        + "· 地址不是直接返回 JSON 的链接\n"
+                        + "· 需要代理，但系统代理未生效\n\n"
+                        + "可换用镜像地址，或把源配置复制到剪贴板后用「从剪贴板导入」。")
+                .setPositiveButton("重试", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        fetchImportUrl(url, replace);
+                    }
+                })
+                .setNeutralButton("改用剪贴板", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        importFromClipboard(replace);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void applyImportedSources(String raw, boolean replace) {
@@ -1315,28 +1826,23 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         mainBox.addView(bottomBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, barHeight));
 
+        // 内容优先导航：首页 / 搜索 / 直播 / 历史 / 设置（后退、刷新、日志收进设置与系统返回）
         bottomBar.addView(navButton(R.drawable.ic_home, "首页", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (!currentUrl.isEmpty()) load(currentUrl);
             }
         }));
-        bottomBar.addView(navButton(R.drawable.ic_back, "后退", new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (web != null && web.canGoBack()) web.goBack();
-                else toast("已经是最早的页面");
-            }
+        bottomBar.addView(navButton(R.drawable.ic_search, "搜索", new View.OnClickListener() {
+            @Override public void onClick(View v) { openSearch(); }
         }));
-        bottomBar.addView(navButton(R.drawable.ic_refresh, "刷新", new View.OnClickListener() {
-            @Override public void onClick(View v) { if (web != null) web.reload(); }
+        bottomBar.addView(navButton(R.drawable.ic_live, "直播", new View.OnClickListener() {
+            @Override public void onClick(View v) { openLive(); }
         }));
-        bottomBar.addView(navButton(R.drawable.ic_fullscreen, "沉浸", new View.OnClickListener() {
-            @Override public void onClick(View v) { applyImmersive(true); }
+        bottomBar.addView(navButton(R.drawable.ic_history, "历史", new View.OnClickListener() {
+            @Override public void onClick(View v) { openHistory(); }
         }));
         bottomBar.addView(navButton(R.drawable.ic_settings, "设置", new View.OnClickListener() {
             @Override public void onClick(View v) { showSheet(); }
-        }));
-        bottomBar.addView(navButton(R.drawable.ic_log, "日志", new View.OnClickListener() {
-            @Override public void onClick(View v) { showLogCenter(); }
         }));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -1370,6 +1876,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 位置比「显示工具栏」高一层，两者不会重叠。
         fabFullscreen = new TextView(this);
         fabFullscreen.setText("全屏播放");
+        fabFullscreen.setContentDescription("全屏播放");
         fabFullscreen.setTextColor(Color.WHITE);
         fabFullscreen.setTextSize(14);
         fabFullscreen.setGravity(Gravity.CENTER);
@@ -1393,6 +1900,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 只要页面里有 <video> 就显示：竖屏播放时也能一键投屏
         fabCast = new TextView(this);
         fabCast.setText("投屏到电视");
+        fabCast.setContentDescription("投屏到电视");
         fabCast.setTextColor(Color.WHITE);
         fabCast.setTextSize(14);
         fabCast.setGravity(Gravity.CENTER);
@@ -1417,6 +1925,48 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 与高级面板要能优先拿到触摸，addView 顺序固定 gesture → line → toggle → panel。
         buildImmersiveLayer();
         buildPlaybackBar();
+        buildSourceManager();
+        applySafeAreaInsets();
+    }
+
+    /** 全面屏 / 手势导航避让：底栏高度、播放面板边距、设置面板底部随系统栏增高。 */
+    private void applySafeAreaInsets() {
+        if (root == null) return;
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public android.view.WindowInsets onApplyWindowInsets(View v,
+                    android.view.WindowInsets insets) {
+                int bottom = insets.getSystemWindowInsetBottom();
+                int left = insets.getSystemWindowInsetLeft();
+                int right = insets.getSystemWindowInsetRight();
+                if (bottomBar != null) {
+                    bottomBar.setPadding(0, dp(2), 0, dp(2) + bottom);
+                    ViewGroup.LayoutParams lp = bottomBar.getLayoutParams();
+                    if (lp != null) {
+                        boolean landscape = getResources().getConfiguration().orientation
+                                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+                        lp.height = dp(landscape ? 50 : 62) + bottom;
+                        bottomBar.setLayoutParams(lp);
+                    }
+                }
+                if (playbackBar != null
+                        && playbackBar.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                    FrameLayout.LayoutParams lp =
+                            (FrameLayout.LayoutParams) playbackBar.getLayoutParams();
+                    lp.bottomMargin = dp(28) + bottom;
+                    lp.leftMargin = dp(16) + left;
+                    lp.rightMargin = dp(16) + right;
+                    playbackBar.setLayoutParams(lp);
+                }
+                if (sheetHost != null) {
+                    sheetHost.setPadding(dp(20), dp(18), dp(20), dp(24) + bottom);
+                }
+                if (sourceOverlay != null) {
+                    sourceOverlay.setPadding(dp(16), dp(14), dp(16), dp(12) + bottom);
+                }
+                return insets;
+            }
+        });
+        root.requestApplyInsets();
     }
 
     private void updateFabFullscreen() {
@@ -1446,6 +1996,43 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 }
             }, 1200);
         }
+    }
+
+    private boolean isHomeUrl(String u) {
+        if (u == null || currentUrl.isEmpty()) return false;
+        String base = currentUrl.replaceAll("/+$", "");
+        return u.equals(base) || u.equals(base + "/")
+                || u.startsWith(base + "/?") || u.startsWith(base + "/#");
+    }
+
+    /** 底栏「搜索」：首页里聚焦搜索框；其它页面先回首页再聚焦。 */
+    private void openSearch() {
+        if (web == null || currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
+        String u = web.getUrl() == null ? "" : web.getUrl();
+        if (!isHomeUrl(u)) { load(currentUrl + "/?focus=search"); return; }
+        web.evaluateJavascript("window.LtvNav?LtvNav.focusSearch():''", new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                if (!"ok".equals(jsString(value))) toast("请在页面顶部搜索框输入");
+            }
+        });
+    }
+
+    /** 底栏「直播」：直接打开上游 /live 页。 */
+    private void openLive() {
+        if (currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
+        load(currentUrl + "/live");
+    }
+
+    /** 底栏「历史」：首页里点「观看历史」；其它页面回首页后自动打开。 */
+    private void openHistory() {
+        if (web == null || currentUrl.isEmpty()) { toast("服务尚未就绪"); return; }
+        String u = web.getUrl() == null ? "" : web.getUrl();
+        if (!isHomeUrl(u)) { load(currentUrl + "/?history=1"); return; }
+        web.evaluateJavascript("window.LtvNav?LtvNav.openHistory():''", new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                if (!"ok".equals(jsString(value))) toast("当前页面没有观看历史入口");
+            }
+        });
     }
 
     private static String fmtTime(double sec) {
@@ -1560,6 +2147,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         exitBtn = new TextView(this);
         // 文案写全「退出全屏」：只写「退出」容易被理解成退出 App
         exitBtn.setText("✕ 退出全屏");
+        exitBtn.setContentDescription("退出全屏");
         exitBtn.setTextColor(0xE6FFFFFF);
         exitBtn.setTextSize(13);
         exitBtn.setGravity(Gravity.CENTER);
@@ -1587,6 +2175,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         panelToggle.setMinWidth(dp(44));
         panelToggle.setMinHeight(dp(44));
         panelToggle.setClickable(true);
+        panelToggle.setContentDescription("播放控制");
         panelToggle.setVisibility(View.GONE);
         panelToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleAdvancedPanel(); }
@@ -1596,6 +2185,28 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
         tLp.setMargins(0, dp(14), dp(16), 0);
         root.addView(panelToggle, tLp);
+
+        // 触控锁按钮：锁定期间唯一可见的控件，点击解锁。
+        lockBtn = new TextView(this);
+        lockBtn.setText("🔒 已锁定");
+        lockBtn.setTextColor(Color.WHITE);
+        lockBtn.setTextSize(12);
+        lockBtn.setGravity(Gravity.CENTER);
+        lockBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        lockBtn.setBackground(round(0x80000000, 18));
+        lockBtn.setMinHeight(dp(40));
+        lockBtn.setClickable(true);
+        lockBtn.setFocusable(true);
+        lockBtn.setContentDescription("解锁触控");
+        lockBtn.setVisibility(View.GONE);
+        lockBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setTouchLocked(false); }
+        });
+        FrameLayout.LayoutParams lockLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        lockLp.setMargins(0, dp(66), dp(16), 0);
+        root.addView(lockBtn, lockLp);
 
         // 投屏按钮放在「⋯」左侧，全屏播放时一键推送到电视
         //
@@ -1625,19 +2236,51 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
     }
 
+    /** 触控锁开关：锁定后吞掉全部手势（仅锁按钮可点）；退出全屏自动解锁。 */
+    private void setTouchLocked(boolean locked) {
+        touchLocked = locked && playbackMode;
+        if (touchLocked) {
+            cancelTapPending();
+            cancelLongPressPending();
+            if (speedBoosted) {
+                speedBoosted = false;
+                callJs("window.__ltv && window.__ltv.boost(false)");
+            }
+            hideAdvancedPanel();
+            if (gestureHint != null) gestureHint.setVisibility(View.GONE);
+            toast("已锁定触控：点右上「已锁定」或按返回键解锁");
+        } else if (playbackMode) {
+            toast("已解锁");
+        }
+        syncTouchLockUi();
+    }
+
+    private void syncTouchLockUi() {
+        if (gestureLayer != null) {
+            gestureLayer.setVisibility((immersiveLayersOn || touchLocked) && playbackMode
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (lockBtn != null) {
+            lockBtn.setVisibility(touchLocked && playbackMode ? View.VISIBLE : View.GONE);
+            if (touchLocked) lockBtn.bringToFront();
+        }
+        syncPanelToggle();
+    }
+
     /** 右上「⋯」只在控制面板 / 网页控制栏出现时显示；空闲全屏时不残留任何按钮。 */
     private void syncPanelToggle() {
         if (panelToggle == null) return;
-        boolean show = playbackMode && (advancedPanelVisible || webControlsMode);
+        boolean show = !touchLocked && playbackMode && (advancedPanelVisible || webControlsMode);
         panelToggle.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) panelToggle.bringToFront();
     }
 
     private void setImmersiveLayers(boolean on) {
         immersiveLayersOn = on;
-        if (gestureLayer != null) gestureLayer.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (gestureLayer != null) gestureLayer.setVisibility((on || touchLocked) && playbackMode
+                ? View.VISIBLE : View.GONE);
         if (gestureHint != null) gestureHint.setVisibility(View.GONE);
-        syncPanelToggle();
+        syncTouchLockUi();
         // 退出口不跟着沉浸模式走：只要还在播放态就必须看得见
         syncExitBtn();
         /* 底部细进度线与「沉浸模式」解耦，只跟「是否在播放」走。
@@ -1649,6 +2292,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             // 顶层优先级：细进度线 / 右上按钮 / 提示 都要在手势层之上
             if (progressLine != null) progressLine.bringToFront();
             if (panelToggle != null) panelToggle.bringToFront();
+            if (lockBtn != null) lockBtn.bringToFront();
             if (gestureHint != null) gestureHint.bringToFront();
             if (exitBtn != null) exitBtn.bringToFront();
         }
@@ -1730,6 +2374,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         /* 投屏面板是网页画的，铺满整屏；手势层此时必须完全让开，否则面板里的
            设备行与按钮收不到触摸（表现就是「面板出来了但点不动」）。 */
         if (castPanelOpen) return false;
+        /* 触控锁：吞掉全部触摸（仅右上锁按钮可点），避免误触切集/暂停 */
+        if (touchLocked) return true;
         if (!playbackMode || !immersiveLayersOn || webControlsMode) return false;
         switch (e.getAction()) {
             case MotionEvent.ACTION_DOWN:
@@ -1916,6 +2562,31 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             }
         });
 
+        // 展开/收起工具行的小把手：暂停紧凑条靠它回到完整面板
+        playbackExpandBtn = new TextView(this);
+        playbackExpandBtn.setText("⌄ 展开工具");
+        playbackExpandBtn.setTextColor(TEXT_DIM);
+        playbackExpandBtn.setTextSize(11);
+        playbackExpandBtn.setGravity(Gravity.CENTER);
+        playbackExpandBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
+        playbackExpandBtn.setMinHeight(dp(26));
+        playbackExpandBtn.setClickable(true);
+        playbackExpandBtn.setFocusable(true);
+        playbackExpandBtn.setContentDescription("展开播放工具");
+        playbackExpandBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean expanded = playbackToolsRow != null
+                        && playbackToolsRow.getVisibility() == View.VISIBLE;
+                panelExpandOverride = !expanded;
+                setPanelExpanded(!expanded);
+            }
+        });
+        LinearLayout.LayoutParams expandLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        expandLp.gravity = Gravity.CENTER_HORIZONTAL;
+        playbackBar.addView(playbackExpandBtn, expandLp);
+
         LinearLayout rowSeek = new LinearLayout(this);
         rowSeek.setOrientation(LinearLayout.HORIZONTAL);
         rowSeek.setGravity(Gravity.CENTER_VERTICAL);
@@ -2007,6 +2678,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
         // ---- 工具行：选集 / 倍速 / 画面 / 投屏 / 更多 ----
         LinearLayout rowTools = new LinearLayout(this);
+        playbackToolsRow = rowTools;
         rowTools.setOrientation(LinearLayout.HORIZONTAL);
         rowTools.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams toolLp = new LinearLayout.LayoutParams(0,
@@ -2051,6 +2723,25 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         // 播放态系统栏已隐藏，底部只留少量安全边距，画面能多露一截
         lp.setMargins(dp(16), 0, dp(16), dp(28));
         root.addView(playbackBar, lp);
+    }
+
+    private void setPanelExpanded(boolean expanded) {
+        if (playbackToolsRow != null) {
+            playbackToolsRow.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        }
+        if (playbackExpandBtn != null) {
+            playbackExpandBtn.setText(expanded ? "⌃ 收起工具" : "⌄ 展开工具");
+            playbackExpandBtn.setContentDescription(expanded ? "收起播放工具" : "展开播放工具");
+        }
+    }
+
+    /** 首次显示面板时按播放态定形态；手动展开后本次可见期间不被按钮回调重置。 */
+    private void applyPanelExpandedForState() {
+        if (panelExpandOverride != null) {
+            setPanelExpanded(panelExpandOverride);
+        } else {
+            setPanelExpanded(!videoPaused);
+        }
     }
 
     /** 面板自动收起：暂停时保持可见，只有播放中才计时。 */
@@ -2102,7 +2793,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     }
 
     private void updatePlayButton() {
-        if (playbackPlayBtn != null) playbackPlayBtn.setText(videoPaused ? "播放" : "暂停");
+        if (playbackPlayBtn != null) {
+            playbackPlayBtn.setText(videoPaused ? "播放" : "暂停");
+            playbackPlayBtn.setContentDescription(videoPaused ? "播放" : "暂停");
+        }
     }
 
     private void updateSpeedButton() {
@@ -2245,6 +2939,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         box.setPadding(dp(14), dp(10), dp(14), dp(10));
         int cols = 5;
         LinearLayout row = null;
+        TextView currentBtn = null;
         for (int i = 0; i < count; i++) {
             if (i % cols == 0) {
                 row = new LinearLayout(this);
@@ -2267,6 +2962,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     dialog.dismiss();
                 }
             });
+            if (i == current) currentBtn = b;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(46), 1f);
             lp.setMargins(dp(3), dp(3), dp(3), dp(3));
             row.addView(b, lp);
@@ -2275,13 +2971,33 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         sv.addView(box);
         dialog.setView(sv);
         dialog.show();
+        final TextView curBtn = currentBtn;
+        if (curBtn != null) {
+            sv.post(new Runnable() {
+                @Override public void run() {
+                    int y = curBtn.getTop();
+                    View p = (View) curBtn.getParent();
+                    if (p != null) y += p.getTop();
+                    sv.scrollTo(0, Math.max(0, y - dp(90)));
+                }
+            });
+        }
         refreshPlayerLabels();
     }
 
-    /** 「更多」菜单：网页控制栏 / 亮度 / 横竖屏 / 退出，避免主面板继续膨胀。 */
+    /** 「更多」菜单：清晰度 / 字幕 / 重载 / 触控锁 / 定时 / 网页栏，避免主面板继续膨胀。 */
     private void showMoreMenu() {
+        String sleepLabel = sleepUntilMs > System.currentTimeMillis()
+                ? "定时关闭：" + fmtTime((sleepUntilMs - System.currentTimeMillis()) / 1000.0) + "后（点取消）"
+                : "定时关闭";
         final CharSequence[] items = {
-                "网页控制栏（倍速 / 清晰度）",
+                "清晰度",
+                "字幕",
+                "重新加载本集",
+                "小窗播放",
+                "锁定触控",
+                sleepLabel,
+                "网页控制栏（高级）",
                 "亮度：" + brightnessLabel(),
                 "切换竖屏 / 横屏",
                 "退出全屏"
@@ -2290,17 +3006,195 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 .setTitle("更多")
                 .setItems(items, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
-                        if (which == 0) switchToWebControls();
-                        else if (which == 1) cycleBrightness();
-                        else if (which == 2) toggleOrientation();
+                        if (which == 0) showQualityDialog();
+                        else if (which == 1) showSubtitleDialog();
+                        else if (which == 2) {
+                            callJs("window.__ltv && window.__ltv.reloadVideo()");
+                            showGestureHint("重新加载本集");
+                            scheduleHintHide(800);
+                        } else if (which == 3) enterPip();
+                        else if (which == 4) setTouchLocked(true);
+                        else if (which == 5) toggleSleepTimer();
+                        else if (which == 6) switchToWebControls();
+                        else if (which == 7) cycleBrightness();
+                        else if (which == 8) toggleOrientation();
                         else exitPlayback();
                     }
                 })
                 .show();
     }
 
+    private void showQualityDialog() {
+        if (web == null) { toast("页面尚未就绪"); return; }
+        web.evaluateJavascript("window.__ltv?window.__ltv.playerOptions():''",
+                new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                String raw = jsString(value);
+                JSONArray list = new JSONArray();
+                int current = -1;
+                try {
+                    JSONObject o = new JSONObject(raw == null ? "{}" : raw);
+                    JSONObject q = o.optJSONObject("qualities");
+                    if (q != null) {
+                        JSONArray a = q.optJSONArray("list");
+                        if (a != null) list = a;
+                        current = q.optInt("current", -1);
+                    }
+                } catch (JSONException ignored) { }
+                if (list.length() == 0) {
+                    toast("当前源没有可选清晰度（单清晰度）");
+                    return;
+                }
+                CharSequence[] items = new CharSequence[list.length()];
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject q = list.optJSONObject(i);
+                    String label = q == null ? ("清晰度 " + (i + 1)) : q.optString("label", "");
+                    items[i] = (i == current ? "✓ " : "") + label;
+                }
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("清晰度")
+                        .setItems(items, new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int which) {
+                                callJs("window.__ltv && window.__ltv.switchQuality(" + which + ")");
+                                showGestureHint("切换清晰度…");
+                                scheduleHintHide(900);
+                            }
+                        })
+                        .show();
+            }
+        });
+    }
+
+    private void showSubtitleDialog() {
+        if (web == null) { toast("页面尚未就绪"); return; }
+        web.evaluateJavascript("window.__ltv?window.__ltv.playerOptions():''",
+                new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                String raw = jsString(value);
+                JSONArray list = new JSONArray();
+                int current = -1;
+                try {
+                    JSONObject o = new JSONObject(raw == null ? "{}" : raw);
+                    JSONObject s = o.optJSONObject("subtitles");
+                    if (s != null) {
+                        JSONArray a = s.optJSONArray("list");
+                        if (a != null) list = a;
+                        current = s.optInt("current", -1);
+                    }
+                } catch (JSONException ignored) { }
+                CharSequence[] items = new CharSequence[list.length() + 1];
+                items[0] = (current < 0 ? "✓ " : "") + "关闭字幕";
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject t = list.optJSONObject(i);
+                    String label = t == null ? ("字幕 " + (i + 1)) : t.optString("label", "");
+                    String lang = t == null ? "" : t.optString("language", "");
+                    items[i + 1] = (i == current ? "✓ " : "") + label
+                            + (lang.isEmpty() ? "" : "（" + lang + "）");
+                }
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle(list.length() == 0 ? "字幕（当前无字幕轨）" : "字幕")
+                        .setItems(items, new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int which) {
+                                callJs("window.__ltv && window.__ltv.setSubtitle(" + (which - 1) + ")");
+                                showGestureHint(which == 0 ? "字幕已关闭" : "字幕已切换");
+                                scheduleHintHide(800);
+                            }
+                        })
+                        .show();
+            }
+        });
+    }
+
+    private void toggleSleepTimer() {
+        if (sleepTimerTask != null) {
+            cancelSleepTimer(true);
+            return;
+        }
+        final CharSequence[] items = {"15 分钟后", "30 分钟后", "60 分钟后", "90 分钟后"};
+        final int[] mins = {15, 30, 60, 90};
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("定时关闭")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        setSleepTimer(mins[which]);
+                    }
+                })
+                .show();
+    }
+
+    private void setSleepTimer(final int minutes) {
+        cancelSleepTimer(false);
+        sleepUntilMs = System.currentTimeMillis() + minutes * 60L * 1000L;
+        sleepTimerTask = new Runnable() {
+            @Override public void run() {
+                sleepTimerTask = null;
+                sleepUntilMs = 0;
+                if (!videoPaused) callJs("window.__ltv && window.__ltv.toggle()");
+                hideAdvancedPanel();
+                toast("定时已到，播放已暂停");
+            }
+        };
+        controlHandler.postDelayed(sleepTimerTask, minutes * 60L * 1000L);
+        toast(minutes + " 分钟后自动暂停");
+    }
+
+    private void cancelSleepTimer(boolean notify) {
+        if (sleepTimerTask != null) {
+            controlHandler.removeCallbacks(sleepTimerTask);
+            sleepTimerTask = null;
+            if (notify) toast("已取消定时关闭");
+        }
+        sleepUntilMs = 0;
+    }
+
     private String brightnessLabel() {
         return brightnessStep == 0 ? "跟随系统" : brightnessStep == 1 ? "60%" : "100%";
+    }
+
+    /** 进入画中画（Android 8+）；不可用时给出明确提示。 */
+    private boolean enterPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !playbackMode || !hasVideo) {
+            toast("小窗播放仅在全屏播放时可用（Android 8+）");
+            return false;
+        }
+        try {
+            hideAdvancedPanel();
+            android.app.PictureInPictureParams.Builder b =
+                    new android.app.PictureInPictureParams.Builder()
+                            .setAspectRatio(new Rational(16, 9));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                b.setAutoEnterEnabled(false);
+            }
+            boolean ok = enterPictureInPictureMode(b.build());
+            if (!ok) toast("无法进入小窗播放");
+            return ok;
+        } catch (Exception e) {
+            appLog.w("player", "进入画中画失败：" + e);
+            return false;
+        }
+    }
+
+    @Override
+    public void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        // 按 Home / 最近任务离开时，若在全屏播放则顺滑切到小窗，而不是暂停在后台
+        if (playbackMode && hasVideo && !touchLocked) enterPip();
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPicture,
+                                              android.content.res.Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPicture, newConfig);
+        inPip = isInPictureInPicture;
+        if (inPip) {
+            hideAdvancedPanel();
+            if (panelToggle != null) panelToggle.setVisibility(View.GONE);
+            if (lockBtn != null) lockBtn.setVisibility(View.GONE);
+        } else {
+            syncTouchLockUi();
+            syncPanelToggle();
+            refreshPlayerLabels();
+        }
     }
 
     private void toggleOrientation() {
@@ -2325,7 +3219,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
     /** 经典模式：轻触画面 / 操作按钮时唤出控制条，4 秒后收起。 */
     private void showPlaybackBarTemporarily() {
-        if (!playbackMode || playbackBar == null) return;
+        if (!playbackMode || playbackBar == null || touchLocked) return;
         if (immersiveLayersOn) { showAdvancedPanel(); return; }
         if (!prefs.getBoolean(KEY_PLAYBACK_BAR, true)) return;
         webControlsMode = false;
@@ -2336,6 +3230,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         playbackBar.setClickable(true);
         playbackBar.setVisibility(View.VISIBLE);
         playbackBar.bringToFront();
+        applyPanelExpandedForState();
         callJs("window.__ltv && window.__ltv.setNativeBar(true)");
         if (!prefs.getBoolean(KEY_CONTROL_AUTOHIDE, true)) return;
         if (videoPaused) return;   // 暂停时保留控制条
@@ -2348,6 +3243,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     /** 直接 GONE，不用 alpha 淡出：alpha=0 但 VISIBLE 的面板会变成透明遮罩吃掉触摸。 */
     private void hidePlaybackBar() {
         cancelControlHide();
+        panelExpandOverride = null;
         if (playbackBar == null) return;
         playbackBar.animate().cancel();
         playbackBar.setAlpha(1f);
@@ -2364,7 +3260,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
 
     /** 沉浸模式：单击画面 / 右上「⋯」唤出完整面板，播放中 5 秒后自动收起（暂停时保持）。 */
     private void showAdvancedPanel() {
-        if (playbackBar == null) return;
+        if (playbackBar == null || touchLocked) return;
         cancelControlHide();
         advancedPanelVisible = true;
         lastPanelActionMs = System.currentTimeMillis();
@@ -2379,6 +3275,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         webUiVisible = true;
         callJs("window.__ltv && window.__ltv.setUiVisible(true)");
         syncPanelToggle();
+        applyPanelExpandedForState();
         playbackBar.animate().cancel();
         playbackBar.setAlpha(1f);
         playbackBar.setClickable(true);
@@ -2393,6 +3290,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     private void hideAdvancedPanel() {
         cancelControlHide();
         advancedPanelVisible = false;
+        panelExpandOverride = null;
         if (playbackBar == null) { syncProgressLine(); return; }
         playbackBar.animate().cancel();
         playbackBar.setAlpha(1f);
@@ -2476,6 +3374,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                                 final boolean resetTimer, final boolean small) {
         TextView t = new TextView(this);
         t.setText(label);
+        t.setContentDescription(label);
         t.setTextColor(TEXT);
         t.setTextSize(small ? 11 : 14);
         t.setGravity(Gravity.CENTER);
@@ -3028,7 +3927,11 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             advancedPanelVisible = false;
             webUiVisible = false;
             bottomWebUi = false;
+            touchLocked = false;
+            inPip = false;
+            cancelSleepTimer(false);
             setImmersiveLayers(false);
+            syncTouchLockUi();
             callJs("window.__ltv && window.__ltv.hideWebControls()");
             callJs("window.__ltv && window.__ltv.setNativeBar(false)");
             callJs("window.__ltv && window.__ltv.setNativeMode(false)");
@@ -3049,7 +3952,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         syncSystemUi();
         // 退出口 / 右上「⋯」的最终状态由播放态与面板态决定，这里做一次兜底同步
         syncExitBtn();
-        syncPanelToggle();
+        syncTouchLockUi();
         updateFabFullscreen();
     }
 
@@ -3261,7 +4164,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     videoPaused = paused;
                     updatePlayButton();
                     if (paused) {
-                        cancelControlHide();      // 暂停 → 面板常驻
+                        cancelControlHide();      // 暂停 → 面板常驻（紧凑条）
+                        if (panelExpandOverride == null) setPanelExpanded(false);
                     } else if (advancedPanelVisible) {
                         schedulePanelHide();      // 继续播放 → 重新开始计时
                     }
@@ -3277,6 +4181,54 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                     if (isFinite(rate) && rate >= 0.5 && rate <= 3) {
                         currentRate = rate;
                         updateSpeedButton();
+                    }
+                }
+            });
+        }
+
+        /** 源管理：单个源测活结果回写（key 对应列表行）。 */
+        @JavascriptInterface
+        public void onSourceTest(final String key, final String json) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    boolean ok = false;
+                    String text = "✗ 测活失败";
+                    try {
+                        JSONObject o = new JSONObject(json == null ? "{}" : json);
+                        ok = o.optBoolean("ok", false);
+                        if (ok) {
+                            text = "✓ " + o.optInt("ms", 0) + "ms · "
+                                    + o.optInt("count", 0) + " 条";
+                        } else {
+                            String err = o.optString("error", "失败");
+                            text = "✗ " + (err.length() > 40 ? err.substring(0, 40) + "…" : err);
+                        }
+                    } catch (JSONException e) {
+                        text = "✗ 返回格式错误";
+                    }
+                    TextView tv = sourceStatusViews.get(key);
+                    if (tv != null) {
+                        tv.setText(text);
+                        tv.setTextColor(ok ? 0xFF5BD68A : 0xFFFF7B7B);
+                    }
+                    if (sourceBatchRunning) {
+                        sourceBatchDone++;
+                        if (ok) sourceBatchOk++;
+                        if (sourceBatchDone >= sourceBatchTotal) {
+                            sourceBatchRunning = false;
+                            if (sourceBatchBtn != null) {
+                                sourceBatchBtn.setText("全部测活");
+                                sourceBatchBtn.setEnabled(true);
+                                sourceBatchBtn.setAlpha(1f);
+                            }
+                            if (sourceSummary != null) {
+                                sourceSummary.setText("测活完成：可用 " + sourceBatchOk
+                                        + " / " + sourceBatchTotal);
+                            }
+                            toast("测活完成：可用 " + sourceBatchOk + " / " + sourceBatchTotal);
+                        } else {
+                            updateSourceBatchUi();
+                        }
                     }
                 }
             });
@@ -3374,6 +4326,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         box.setBackgroundResource(tv.resourceId);
         box.setClickable(true);
         box.setFocusable(true);
+        box.setContentDescription(label);
         box.setOnClickListener(listener);
 
         ImageView icon = new ImageView(this);
@@ -3504,6 +4457,15 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         card.addView(overlaySecondary, sp);
     }
 
+    private TextView sheetSection(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(ACCENT);
+        t.setTextSize(13);
+        t.setPadding(0, dp(18), 0, dp(6));
+        return t;
+    }
+
     private void buildSheet() {
         scrim = new View(this);
         scrim.setBackgroundColor(0xAA000000);
@@ -3556,6 +4518,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         });
         header.addView(close);
 
+        sheet.addView(sheetSection("服务与源"));
         localModeBox = new CheckBox(this);
         localModeBox.setText("使用手机本地服务（不依赖电脑）");
         localModeBox.setTextColor(TEXT);
@@ -3621,7 +4584,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         portEdit.setPadding(dp(14), dp(12), dp(14), dp(12));
 
         passwordEdit = new EditText(this);
-        passwordEdit.setHint("访问密码（留空=不校验）");
+        passwordEdit.setHint("访问密码（留空=本机随机密码自动登录）");
         passwordEdit.setSingleLine(true);
         passwordEdit.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -3645,6 +4608,13 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         sheet.addView(row, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView saveHint = new TextView(this);
+        saveHint.setText("播放与浏览器开关即时生效；服务/端口/密码点「保存并应用」后生效。");
+        saveHint.setTextSize(11);
+        saveHint.setTextColor(TEXT_DIM);
+        saveHint.setPadding(0, dp(8), 0, 0);
+        sheet.addView(saveHint);
 
         Button save = primaryButton("保存并应用", new View.OnClickListener() {
             @Override public void onClick(View v) { onSheetSave(); }
@@ -3672,6 +4642,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         Button reimport = textButton("重新导入内置源", new View.OnClickListener() {
             @Override public void onClick(View v) { hideSheet(); injectPreset(true); }
         });
+        // 本发行版不含内置源资产时隐藏该入口，避免普通用户困惑
+        reimport.setVisibility(presetJson.isEmpty() ? View.GONE : View.VISIBLE);
         sheet.addView(reimport, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -3694,10 +4666,32 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        Button sourceMenu = textButton("源管理（导入 / 导出）", new View.OnClickListener() {
+        Button sourceManagerBtn = textButton("源管理（列表 / 测活 / 增删改）",
+                new View.OnClickListener() {
+            @Override public void onClick(View v) { showSourceManager(); }
+        });
+        sheet.addView(sourceManagerBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        Button sourceMenu = textButton("源导入 / 导出", new View.OnClickListener() {
             @Override public void onClick(View v) { showSourceMenu(); }
         });
         sheet.addView(sourceMenu, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        Button immersiveBrowse = textButton("沉浸浏览（隐藏底部导航）", new View.OnClickListener() {
+            @Override public void onClick(View v) { hideSheet(); applyImmersive(true); }
+        });
+        sheet.addView(immersiveBrowse, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        Button refreshPage = textButton("刷新当前页面", new View.OnClickListener() {
+            @Override public void onClick(View v) { hideSheet(); if (web != null) web.reload(); }
+        });
+        sheet.addView(refreshPage, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -3715,6 +4709,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        sheet.addView(sheetSection("浏览器"));
         desktopBox = new CheckBox(this);
         desktopBox.setText("桌面模式（以电脑版页面显示）");
         desktopBox.setTextColor(TEXT);
@@ -3748,6 +4743,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        sheet.addView(sheetSection("播放"));
         landscapeBox = new CheckBox(this);
         landscapeBox.setText("全屏播放时自动横屏");
         landscapeBox.setTextColor(TEXT);
@@ -3795,7 +4791,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
         CheckBox immersiveBox = new CheckBox(this);
-        immersiveBox.setText("抖音式沉浸播放（无遮挡 / 单击暂停 / 滑动快进）");
+        immersiveBox.setText("沉浸播放（单击出控制栏 / 双击快进 / 滑动进度）");
         immersiveBox.setTextColor(TEXT);
         immersiveBox.setTextSize(14);
         immersiveBox.setButtonTintList(ColorStateList.valueOf(ACCENT));
@@ -3807,7 +4803,7 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 if (!playbackMode) return;
                 hideAdvancedPanel();
                 setImmersiveLayers(checked);
-                if (checked) toast("已切到沉浸播放：单击暂停 / 左右滑快进 / 右上 ⋯ 更多");
+                if (checked) toast("已切到沉浸播放：单击出控制栏 / 双击左右快进");
                 else showPlaybackBarTemporarily();
             }
         });
@@ -3900,6 +4896,31 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             return;
         }
 
+        final boolean fUseLocal = useLocal;
+        final int fPort = port;
+        final String fPw = pw;
+        final boolean fLan = lan;
+        boolean originChanged = (useLocal != localMode)
+                || (useLocal && port != localPort);
+        if (originChanged) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("服务地址将变更")
+                    .setMessage("源配置、观看历史和续播进度按服务地址（来源）保存在本机。\n\n"
+                            + "切到新地址后，旧地址的数据不会自动迁移，看起来可能像“配置丢了”。\n\n"
+                            + "建议先用「源管理 → 导出配置」备份源，再继续。")
+                    .setPositiveButton("仍要保存", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int which) {
+                            applySheetSettings(fUseLocal, fPort, fPw, fLan);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        applySheetSettings(useLocal, port, pw, lan);
+    }
+
+    private void applySheetSettings(boolean useLocal, int port, String pw, boolean lan) {
         prefs.edit()
                 .putBoolean(KEY_LOCAL_MODE, useLocal)
                 .putBoolean(KEY_LAN, lan)
@@ -4077,6 +5098,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
         diagnoseTemplate = readAsset("diagnose.js");
         importTemplate = readAsset("import-sources.js");
         exportTemplate = readAsset("export-sources.js");
+        sourceManagerJs = readAsset("source-manager.js");
+        navJs = readAsset("nav.js");
         try {
             JSONObject counts = new JSONObject(readAsset("sources.json"))
                     .getJSONObject("counts");
@@ -4249,8 +5272,36 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                         try { pageSourceCount = Integer.parseInt(v); }
                         catch (Exception e) { pageSourceCount = -1; }
                         updateStatLine();
+                        maybePromptFirstSource();
                     }
                 });
+    }
+
+    /** 首次进入且一个源都没有时，主动引导一次（只提示一次，点稍后不再打扰）。 */
+    private void maybePromptFirstSource() {
+        if (pageSourceCount != 0 || web == null) return;
+        if (prefs.getBoolean("source_prompted_v1", false)) return;
+        if (playbackMode || sheetVisible() || overlayVisible()
+                || (sourceOverlay != null && sourceOverlay.getVisibility() == View.VISIBLE)) return;
+        String u = web.getUrl() == null ? "" : web.getUrl();
+        if (u.contains("/watch") || u.contains("/live")) return;
+        prefs.edit().putBoolean("source_prompted_v1", true).apply();
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("还没有点播源")
+                .setMessage("LibreTV 不内置任何采集站，需要先配置源才能搜索影片。\n\n"
+                        + "可以订阅一份公开源列表，也可以手动添加苹果 CMS 接口地址。")
+                .setPositiveButton("导入订阅", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        showImportUrlDialog(false);
+                    }
+                })
+                .setNeutralButton("手动添加", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        showSourceDialog(null);
+                    }
+                })
+                .setNegativeButton("稍后", null)
+                .show();
     }
 
     // ------------------------------------------------ 源健康度：一键恢复
@@ -4468,6 +5519,9 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 if (prefs.getBoolean(KEY_MOBILE_CSS, true) && web != null) {
                     web.evaluateJavascript(MOBILE_CSS_JS, null);
                 }
+                // 源管理 / 底栏导航的网页侧桥接（幂等，重复注入无害）
+                if (!sourceManagerJs.isEmpty()) web.evaluateJavascript(sourceManagerJs, null);
+                if (!navJs.isEmpty()) web.evaluateJavascript(navJs, null);
                 // 全屏播放增强：重定向原生全屏、放大控件、建立状态上报
                 if (!playerTouchJs.isEmpty() && url.startsWith(currentUrl)) {
                     web.evaluateJavascript(playerTouchJs, null);
@@ -4550,10 +5604,34 @@ public class MainActivity extends Activity implements LocalServer.Callback {
             public void onDownloadStart(String url, String userAgent,
                                         String contentDisposition, String mimeType,
                                         long contentLength) {
+                String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
                 try {
-                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                    if (dm == null) throw new IllegalStateException("no DownloadManager");
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    String cookie = CookieManager.getInstance().getCookie(url);
+                    if (cookie != null && !cookie.isEmpty()) {
+                        req.addRequestHeader("Cookie", cookie);
+                    }
+                    if (userAgent != null && !userAgent.isEmpty()) {
+                        req.addRequestHeader("User-Agent", userAgent);
+                    }
+                    req.setTitle(fileName);
+                    req.setDescription("LibreTV 下载");
+                    req.setMimeType(mimeType);
+                    req.setNotificationVisibility(
+                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                    dm.enqueue(req);
+                    toast("开始下载：" + fileName + "（在系统通知查看进度）");
+                    appLog.i("download", "DownloadManager enqueued: " + fileName);
                 } catch (Exception e) {
-                    toast("无法打开下载链接");
+                    appLog.w("download", "应用内下载失败，回退外部打开：" + e);
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception e2) {
+                        toast("无法打开下载链接");
+                    }
                 }
             }
         });
@@ -4689,6 +5767,10 @@ public class MainActivity extends Activity implements LocalServer.Callback {
                 hideCustomView();
                 return true;
             }
+            if (touchLocked) {
+                setTouchLocked(false);
+                return true;
+            }
             if (sheetVisible()) {
                 hideSheet();
                 return true;
@@ -4730,7 +5812,8 @@ public class MainActivity extends Activity implements LocalServer.Callback {
     @Override
     protected void onPause() {
         super.onPause();
-        if (web != null) web.onPause();
+        // PiP 期间 Activity 虽 Paused，WebView 仍需继续渲染小窗画面
+        if (web != null && !inPip) web.onPause();
         CookieManager.getInstance().flush();
     }
 
